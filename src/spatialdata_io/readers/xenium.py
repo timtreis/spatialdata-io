@@ -531,7 +531,7 @@ def xenium(
         if want_labels:
             if masks:
                 labels[f"{name}_labels"] = _get_labels(
-                    cells_zarr_ctx.group, 0 if is_nucleus else 1, labels_models_kwargs
+                    cells_zarr_ctx.group, 0 if is_nucleus else 1, specs, labels_models_kwargs
                 )
             elif polys is not None:
                 # v1.x nuclei map 1:1 to the cells, so without a nucleus mapping they take the cells'
@@ -565,6 +565,13 @@ def xenium(
 
     for table in sdata.tables.values():
         _set_observation_unit(table, "cell", None)
+    if cells_zarr_ctx is not None and cells_zarr_ctx.has_masks and (cells_labels or nucleus_labels):
+        attrs = cells_zarr_ctx.group.attrs
+        sdata.attrs["xenium_masks"] = {
+            "cells_zarr_version": f"{attrs.get('major_version')}.{attrs.get('minor_version')}",
+            "pixels_per_micron": _mask_um_to_pixel(cells_zarr_ctx.group),
+            "scale_to_global": _mask_scale(cells_zarr_ctx.group, specs),
+        }
     return _set_reader_metadata(sdata, "xenium")
 
 
@@ -805,16 +812,43 @@ def _zarr_polygons(cells: _XeniumCells, mask_index: int, specs: dict[str, Any]) 
     return ShapesModel.parse(geo_df, transformations={"global": scale})
 
 
+def _mask_um_to_pixel(cells_zarr: zarr.Group) -> float:
+    """Mask pixels per micron, from ``masks/homogeneous_transform`` (diag(4.705882, 4.705882, 1, 1) in real bundles)."""
+    if "homogeneous_transform" not in cells_zarr["masks"]:
+        raise ValueError(
+            "cells.zarr.zip has masks but no masks/homogeneous_transform, so their pixel size is unknown and they "
+            "cannot be placed. Pass `cells_labels=False` and `nucleus_labels=False` to read the rest."
+        )
+    t = np.asarray(_zarr_array(cells_zarr, "masks/homogeneous_transform"), dtype=float)
+    factor = float(t[0, 0]) if t.shape == (4, 4) else 0.0
+    if not factor > 0 or not np.allclose(t, np.diag([factor, factor, 1.0, 1.0]), atol=1e-6):
+        raise ValueError(f"cells.zarr.zip: masks/homogeneous_transform is not one xy scale: {t.tolist()}")
+    return factor
+
+
+def _mask_scale(cells_zarr: zarr.Group, specs: dict[str, Any]) -> float:
+    """``global`` units per mask pixel: 1 when the bundle's ``pixel_size`` is the masks' own."""
+    scale = 1.0 / (_mask_um_to_pixel(cells_zarr) * specs["pixel_size"])
+    return 1.0 if abs(scale - 1.0) < 1e-5 else scale  # the transform is stored as float32
+
+
 def _get_labels(
     cells_zarr: zarr.Group,
     mask_index: int,
+    specs: dict[str, Any],
     labels_models_kwargs: Mapping[str, Any] = MappingProxyType({}),
 ) -> DataArray:
-    """Read the labels raster from cells.zarr.zip masks/{mask_index}."""
+    """Read the labels raster from cells.zarr.zip masks/{mask_index}, scaled from mask pixels to ``global``.
+
+    A bundle without a morphology image may state another ``pixel_size`` than the masks have (GEO / Zenodo deposits
+    read with ``pixel_size`` 1.0, ``global`` in microns): the masks are then 4.7 times finer than ``global``.
+    """
     if mask_index not in [0, 1]:
         raise ValueError(f"mask_index must be 0 or 1, found {mask_index}.")
     masks = da.from_array(_zarr_array(cells_zarr, f"masks/{mask_index}"))
-    return Labels2DModel.parse(masks, dims=("y", "x"), transformations={"global": Identity()}, **labels_models_kwargs)
+    scale = _mask_scale(cells_zarr, specs)
+    transform = Identity() if scale == 1.0 else Scale([scale, scale], axes=("x", "y"))
+    return Labels2DModel.parse(masks, dims=("y", "x"), transformations={"global": transform}, **labels_models_kwargs)
 
 
 _LABELS_TILE = (4096, 4096)  # tile of the labels rebuilt from boundary polygons (64 MB of uint32)

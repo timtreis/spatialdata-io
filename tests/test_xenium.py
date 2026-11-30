@@ -779,3 +779,46 @@ def test_zarr_polygons_from_cells_zarr_without_masks() -> None:
     with pytest.warns(UserWarning, match="1 polygon"):
         labels = _get_labels_from_boundaries(polys, {"pixel_size": 1.0}, mapping)
     assert set(np.unique(labels.data.compute())) == {0, 8}
+
+
+def _masks_group(transform: np.ndarray | None) -> "zarr.Group":
+    import zarr
+
+    g = zarr.group()
+    masks = g.create_group("masks")
+    masks.create_array("1", data=np.arange(12, dtype=np.uint32).reshape(3, 4))
+    if transform is not None:
+        masks.create_array("homogeneous_transform", data=transform.astype(np.float32))
+    return g
+
+
+@pytest.mark.parametrize(("pixel_size", "scale"), [(0.2125, 1.0), (1.0, 0.2125), (0.425, 0.5)])
+def test_masks_are_scaled_from_their_own_pixels_to_global(pixel_size: float, scale: float) -> None:
+    # zenodo:20388043 and zenodo:17818852: read with pixel_size 1.0 (no image), masks 4.7 times finer than `global`
+    from spatialdata.transformations import Identity, get_transformation
+
+    from spatialdata_io.readers.xenium import _get_labels
+
+    labels = _get_labels(_masks_group(np.diag([4.705882, 4.705882, 1, 1])), 1, {"pixel_size": pixel_size})
+    t = get_transformation(labels)
+    matrix = t.to_affine_matrix(("x", "y"), ("x", "y"))
+    np.testing.assert_allclose(np.diag(matrix), [scale, scale, 1], rtol=1e-5)
+    assert isinstance(t, Identity) == (scale == 1.0)  # native bundles are stored as before
+    assert np.array_equal(labels.data.compute(), np.arange(12).reshape(3, 4))
+
+
+@pytest.mark.parametrize(
+    ("transform", "match"),
+    [
+        (None, "no masks/homogeneous_transform"),
+        (np.diag([4.705882, 4.0, 1, 1]), "not one xy scale"),
+        (np.diag([0.0, 0.0, 1, 1]), "not one xy scale"),
+        (np.array([[4.7, 0, 0, 5], [0, 4.7, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1.0]]), "not one xy scale"),
+        (np.eye(3), "not one xy scale"),
+    ],
+)
+def test_masks_without_a_usable_transform_are_refused(transform: np.ndarray | None, match: str) -> None:
+    from spatialdata_io.readers.xenium import _get_labels
+
+    with pytest.raises(ValueError, match=match):
+        _get_labels(_masks_group(transform), 1, {"pixel_size": 1.0})
