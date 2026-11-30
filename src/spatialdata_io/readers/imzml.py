@@ -109,7 +109,17 @@ def imzml(
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)  # pyimzml warns about outdated ontology term names
         parser = ImzMLParser(source, ibd_file=ibd)
-    _check_ibd_length(parser, _ibd_path(path))
+    uuid_mismatch = _uuid_mismatch(path, head)
+    uuid_note = (
+        "; {declared} is the UUID in the imzML, {ibd} in the .ibd".format(**uuid_mismatch) if uuid_mismatch else ""
+    )
+    surplus_bytes = _check_ibd_length(parser, _ibd_path(path), uuid_note)
+    for what in (
+        f"the UUIDs of the imzML and the .ibd differ{uuid_note}" if uuid_mismatch else "",
+        f"the .ibd has {surplus_bytes} bytes after the last spectrum the imzML indexes" if surplus_bytes else "",
+    ):
+        if what:
+            logger.warning(f"{path.name}: {what}.")
     coords = np.asarray(parser.coordinates)
     # continuous mode: one shared m/z array, so the spectra can be sliced straight from a memmap of the .ibd
     ibd_path = _ibd_path(path) if "IMS:1000030" in head and len(set(parser.mzOffsets)) == 1 else None
@@ -171,7 +181,7 @@ def imzml(
         )
         # a replaced .ibd (e.g. a recalibrated one) can decode fine; with a checksum mismatch too, it does not belong
         if n_bad > _MAX_UNDECODABLE * len(coords) or checksum_mismatch:
-            raise ValueError(f"{what}: the .ibd does not decode with this .imzML.")
+            raise ValueError(f"{what}: the .ibd does not decode with this .imzML{uuid_note}.")
         logger.warning(what)
     keep = np.flatnonzero((n_peaks > 0) & ~unplaced)
     xy = coords[keep, :2]
@@ -218,6 +228,8 @@ def imzml(
         "n_spectra_undecodable": n_bad,
         **({"header_repaired": repairs} if repairs else {}),
         "ibd_checksum_mismatch": checksum_mismatch,
+        **({"uuid_mismatch": uuid_mismatch} if uuid_mismatch else {}),
+        **({"surplus_ibd_bytes": surplus_bytes} if surplus_bytes else {}),
         "n_features": len(var),
         "n_pixels_empty": int((~unplaced).sum() - len(keep)),
         "pixel_size_um": px,
@@ -414,8 +426,29 @@ def _repaired_header(path: Path, head: str) -> tuple[bytes | None, list[str]]:
     return data, repairs
 
 
-def _check_ibd_length(parser: Any, ibd: Path) -> None:
-    """Raise when spectra point past the end of the .ibd (sddb_e5kd42j6uj: 8.2 GB deposited, 13.2 GB referenced)."""
+def _uuid_mismatch(path: Path, head: str) -> dict[str, str] | None:
+    """The UUID the imzML declares and the one in the .ibd's first 16 bytes, when they differ; recorded, never refused.
+
+    10 of 972 deposited pairs differ, and a re-exported file can decode fine. 30 of 972 store the first three groups
+    little-endian, which is accepted.
+    """
+    m = re.search(r'accession="IMS:1000080"[^>]*?value="([^"]*)"', head)
+    declared = re.sub(r"[^0-9a-f]", "", m[1].lower()) if m else ""
+    if len(declared) != 32 or not declared.strip("0"):
+        return None
+    with open(_ibd_path(path), "rb") as f:
+        b = f.read(16)
+    if len(b) < 16:
+        return None  # _check_ibd_length refuses it
+    swapped = b[3::-1] + b[5:3:-1] + b[7:5:-1] + b[8:]
+    return None if declared in (b.hex(), swapped.hex()) else {"declared": declared, "ibd": b.hex()}
+
+
+def _check_ibd_length(parser: Any, ibd: Path, note: str = "") -> int:
+    """Raise when spectra point past the end of the .ibd (sddb_e5kd42j6uj: 8.2 GB deposited, 13.2 GB referenced).
+
+    Returns the bytes after the last indexed spectrum (sddb_ua4nr72pdh has another section's imzML).
+    """
     size = ibd.stat().st_size
     ends = [
         np.asarray(off) + np.asarray(n) * np.dtype(precision).itemsize
@@ -427,8 +460,9 @@ def _check_ibd_length(parser: Any, ibd: Path) -> None:
     if (past := int(((ends[0] > size) | (ends[1] > size)).sum())) > 0:
         raise ValueError(
             f"{ibd.name} is {size} bytes, but {past} of {len(ends[0])} spectra point past its end (up to "
-            f"{int(max(e.max() for e in ends))} bytes): the .ibd is truncated or not the one this .imzML indexes."
+            f"{int(max(e.max() for e in ends))} bytes): the .ibd is truncated or not the one this .imzML indexes{note}."
         )
+    return size - int(max((e.max() for e in ends if len(e)), default=size))
 
 
 def _scan_window(head: str) -> tuple[float, float] | None:

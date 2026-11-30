@@ -474,3 +474,65 @@ def test_one_percent_past_the_scan_window_is_kept(tmp_path: Path) -> None:
     )
     path = _write(tmp_path / "w.imzML", extra_settings=_PIXEL_SIZE + window)
     assert imzml(path)["table"].uns["spatialdata_io"]["n_spectra_undecodable"] == 0
+
+
+def _change_uuid(ibd: Path, new: bytes = bytes(range(16))) -> None:
+    ibd.write_bytes(new + ibd.read_bytes()[16:])
+
+
+def test_uuid_mismatch_is_recorded_not_refused(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    path = _write(tmp_path / "s.imzML", extra_settings=_PIXEL_SIZE)
+    _change_uuid(tmp_path / "s.ibd")
+    uns = imzml(path)["table"].uns["spatialdata_io"]
+    assert uns["uuid_mismatch"]["ibd"] == bytes(range(16)).hex() != uns["uuid_mismatch"]["declared"]
+    assert "the UUIDs of the imzML and the .ibd differ" in caplog.text
+    assert "surplus_ibd_bytes" not in uns
+
+
+def test_little_endian_uuid_is_accepted(tmp_path: Path) -> None:
+    # 30 of 972 deposited pairs store the first three UUID groups little-endian
+    path = _write(tmp_path / "s.imzML", extra_settings=_PIXEL_SIZE)
+    b = (tmp_path / "s.ibd").read_bytes()[:16]
+    _change_uuid(tmp_path / "s.ibd", b[3::-1] + b[5:3:-1] + b[7:5:-1] + b[8:])
+    assert "uuid_mismatch" not in imzml(path)["table"].uns["spatialdata_io"]
+
+
+@pytest.mark.parametrize("value", ["", "00000000000000000000000000000000", "not-a-uuid"])
+def test_absent_or_placeholder_uuid_is_not_a_mismatch(tmp_path: Path, value: str) -> None:
+    from spatialdata_io.readers.imzml import _uuid_mismatch
+
+    (tmp_path / "s.ibd").write_bytes(bytes(range(32)))
+    assert _uuid_mismatch(tmp_path / "s.imzML", f'<cvParam accession="IMS:1000080" value="{value}"/>') is None
+
+
+def test_surplus_ibd_bytes_are_recorded_not_refused(tmp_path: Path) -> None:
+    path = _write(tmp_path / "s.imzML", extra_settings=_PIXEL_SIZE)
+    with open(tmp_path / "s.ibd", "ab") as f:
+        f.write(b"x" * 100)
+    uns = imzml(path)["table"].uns["spatialdata_io"]
+    assert uns["surplus_ibd_bytes"] == 100 and "uuid_mismatch" not in uns
+
+
+def test_matching_file_records_neither_and_both_survive_writing(tmp_path: Path) -> None:
+    path = _write(tmp_path / "s.imzML", extra_settings=_PIXEL_SIZE)
+    uns = imzml(path)["table"].uns["spatialdata_io"]
+    assert "uuid_mismatch" not in uns and "surplus_ibd_bytes" not in uns
+    _change_uuid(tmp_path / "s.ibd")
+    with open(tmp_path / "s.ibd", "ab") as f:
+        f.write(b"xx")
+    imzml(path).write(tmp_path / "s.zarr")
+    uns = read_zarr(tmp_path / "s.zarr")["table"].uns["spatialdata_io"]
+    assert uns["surplus_ibd_bytes"] == 2 and uns["uuid_mismatch"]["ibd"] == bytes(range(16)).hex()
+
+
+def test_refusals_name_the_uuids(tmp_path: Path) -> None:
+    path = _write(tmp_path / "s.imzML", extra_settings=_PIXEL_SIZE)
+    _change_uuid(tmp_path / "s.ibd")
+    good = (tmp_path / "s.ibd").read_bytes()
+    (tmp_path / "s.ibd").write_bytes(good[:-40])
+    with pytest.raises(ValueError, match=f"point past its end.*{bytes(range(16)).hex()} in the .ibd"):
+        imzml(path)
+    many = _write_many(tmp_path / "m.imzML", 10, 5)
+    _change_uuid(tmp_path / "m.ibd")
+    with pytest.raises(ValueError, match=f"does not decode.*{bytes(range(16)).hex()} in the .ibd"):
+        imzml(many)
