@@ -983,3 +983,27 @@ def test_blanks_round_trip(csv: Path, tmp_path: Path) -> None:
     back = SpatialData.read(tmp_path / "x.zarr")["table"]
     pd.testing.assert_frame_equal(back.var, sdata["table"].var)
     assert back.X.toarray().tolist() == sdata["table"].X.toarray().tolist()
+
+
+def test_h5ad_obs_names_with_spaces_are_renamed_and_recorded(tmp_path: Path) -> None:
+    # GSE280895_uninfected.h5ad: obs columns "Topic 1" to "Topic 6"
+    obs = {"center_x": [1.0, 2.0], "center_y": [3.0, 4.0], "Topic 1": [0.1, 0.9], "Topic 2": [0.2, 0.8]}
+    sdata = cell_table(_h5ad(tmp_path / "a.h5ad", obs_cols=obs), unit="um")
+    from spatialdata import read_zarr
+
+    sdata.write(tmp_path / "s.zarr")
+    table = read_zarr(tmp_path / "s.zarr")["table"]
+    np.testing.assert_array_equal(table.obs[["Topic_1", "Topic_2"]].to_numpy(), [[0.1, 0.2], [0.9, 0.8]])
+    pairs = np.asarray(table.uns["spatialdata_io"]["renamed_columns"]).tolist()
+    assert pairs == [["Topic 1", "Topic_1"], ["Topic 2", "Topic_2"]]
+
+
+@pytest.mark.parametrize("other", ["Topic_1", "topic_1", "Topic#1"])
+def test_h5ad_obs_names_that_become_equal_are_refused(tmp_path: Path, other: str) -> None:
+    obs = {"center_x": [1.0, 2.0], "center_y": [3.0, 4.0], "Topic 1": [0.1, 0.9], other: [0.2, 0.8]}
+    with pytest.raises(ValueError, match="map to the same name"):
+        cell_table(_h5ad(tmp_path / "a.h5ad", obs_cols=obs), unit="um")
+
+
+def test_valid_obs_names_record_no_renames(csv: Path) -> None:
+    assert "renamed_columns" not in cell_table(csv, unit="um")["table"].uns["spatialdata_io"]

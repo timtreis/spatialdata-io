@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import scipy.io
 import scipy.sparse as sp
-from spatialdata import SpatialData
+from spatialdata import SpatialData, sanitize_name
 from spatialdata._logging import logger
 from spatialdata.models import ShapesModel, TableModel
 from spatialdata.transformations import BaseTransformation, Identity, Scale
@@ -105,6 +105,22 @@ def _resolve_radius(
             area = _positive(obs, "area")
             return "derived:area", np.sqrt(area / np.pi)
     return "default", _DEFAULT_RADIUS_UM
+
+
+def _rename_invalid_columns(obs: pd.DataFrame) -> list[list[str]]:
+    """Rename in place the obs columns SpatialData cannot store ("Topic 1"); the ``[deposited, stored]`` name pairs.
+
+    Two columns that would share a name (ignoring case, as SpatialData compares them) raise: none is dropped.
+    """
+    stored = [sanitize_name(str(c), is_dataframe_column=True) for c in obs.columns]
+    by_name: dict[str, list[str]] = {}
+    for old, new in zip(obs.columns, stored, strict=True):
+        by_name.setdefault(new.lower(), []).append(str(old))
+    if clash := [names for names in by_name.values() if len(names) > 1]:
+        raise ValueError(f"obs columns {clash[0]} map to the same name after replacing characters SpatialData refuses.")
+    renamed = [[str(old), new] for old, new in zip(obs.columns, stored, strict=True) if str(old) != new]
+    obs.columns = pd.Index(stored)
+    return renamed
 
 
 def _build(
@@ -235,6 +251,7 @@ def _build(
     adata.obsm["spatial"] = obs[[x, y]].to_numpy(dtype=float)
 
     adata.obs[_REGION_KEY] = pd.Categorical(region_of)
+    renamed = _rename_invalid_columns(adata.obs)
 
     coords = obs[[x, y]].to_numpy(dtype=float)
     radius = np.broadcast_to(np.asarray(radius_um) / factor, (n,))
@@ -264,6 +281,8 @@ def _build(
         "integer_counts": integer,
         "n_coordinates_unmatched": n_coordinates_unmatched,
     }
+    if renamed:
+        table.uns["spatialdata_io"]["renamed_columns"] = renamed
     if feature_types:
         table.uns["spatialdata_io"]["feature_split"] = "the deposit stored these features in one matrix; split by unit"
     sdata = SpatialData(shapes=shapes_by_region, tables=split_by_feature_type(table, controls=controls))
