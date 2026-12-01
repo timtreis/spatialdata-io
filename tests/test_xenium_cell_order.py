@@ -208,6 +208,7 @@ def _pieces(a: list[tuple[int, int]], b: list[tuple[int, int]], path: Path) -> N
 REFUSED = {
     "both orders close": ([(0, 0), (1, 0), (1, 1)], [(1, 1), (0, 1), (0, 0)]),
     "neither order closes": ([(0, 0), (1, 0)], [(1, 1), (0, 1)]),
+    "a ring and an open piece that ends on it": ([(0, 0), (1, 0), (1, 1), (0, 0)], [(5, 0), (5, 5), (0, 0)]),
     "two rings of their own": ([(0, 0), (1, 0), (1, 1), (0, 0)], [(0, 0), (5, 0), (5, 5), (0, 0)]),
 }
 
