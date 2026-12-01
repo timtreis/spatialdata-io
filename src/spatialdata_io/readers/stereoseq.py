@@ -454,6 +454,42 @@ def _default_dataset_id(path: Path) -> str:
     return re.sub(r"^GSM\d+_", "", Path(path).name).split(".")[0]
 
 
+# columns of the per-gene table kept in var (geneName is its index; offset only indexes geneExp)
+_GEF_GENE_FIELDS = ("geneID", "cellCount", "expCount", "maxMIDcount")
+_GEF_READ = {"cell", "cellBorder", "cellExp", "cellExpExon", "cellExon", "cellTypeList", "gene", "geneExon"}
+_GEF_NOT_READ = {
+    "geneExp": "the cellExp entries again, ordered by gene",
+    "geneExpExon": "the cellExpExon values again, ordered by gene",
+    "blockIndex": "spatial index of the cells",
+    "blockSize": "spatial index of the cells",
+}
+# root attributes kept in uns; geftool_ver is a vector, kept as text
+_GEF_HEADER = ("sn", "version", "bin_type", "offsetX", "offsetY", "maxX", "maxY", "geftool_ver")
+_GEF_GROUPS_NOT_READ = {"codedCellBlock": "rendering tiles of the cell borders"}
+
+
+def _gef_header(f: h5py.File) -> dict[str, Any]:
+    """The root attributes of a GEF, scalars as scalars and vectors as lists."""
+    header = {}
+    for key in _GEF_HEADER:
+        if key in f.attrs:
+            value = np.asarray(f.attrs[key])
+            header[key] = value.reshape(-1).tolist() if value.size > 1 else _gef_attr(f, key)
+    return {k: v for k, v in header.items() if v is not None}
+
+
+def _check_gef_fields(f: h5py.File) -> None:
+    """Raise when a cellbin GEF holds a dataset or a column that the reader neither keeps nor lists as not read."""
+    unknown = [f"cellBin/{k}" for k in f["cellBin"] if k not in _GEF_READ and k not in _GEF_NOT_READ]
+    unknown += [k for k in f if k not in ("cellBin", "geneExp") and k not in _GEF_GROUPS_NOT_READ]
+    cell_fields = ("id", "x", "y", "offset", "geneCount", "expCount", "dnbCount", "area", "cellTypeID", "clusterID")
+    for name, known in (("cell", cell_fields), ("gene", ("geneName", "offset", *_GEF_GENE_FIELDS))):
+        unknown += [f"cellBin/{name}.{c}" for c in f["cellBin"][name].dtype.names if c not in known]
+    unknown += [f"cellBin/cellExp.{c}" for c in f["cellBin/cellExp"].dtype.names if c not in ("geneID", "count")]
+    if unknown:
+        raise ValueError(f"{f.filename}: fields the reader does not keep: {unknown}. Nothing is dropped silently.")
+
+
 def _read_cells(
     f: h5py.File, *, dataset_id: str, transform: Mapping[str, BaseTransformation]
 ) -> tuple[ad.AnnData, GeoDataFrame, int]:
@@ -474,6 +510,7 @@ def _read_cells(
     ``cell_id``, and the number of cells whose border was degenerate and got a fallback square.
     """
     g = f["cellBin"]
+    _check_gef_fields(f)
     cell = g["cell"][:]
     n = len(cell)
 
@@ -486,6 +523,13 @@ def _read_cells(
     data = exp["count"][take].astype(np.int64)
     dtype = np.int32 if data.size == 0 or data.max() <= np.iinfo(np.int32).max else np.int64
     x_mat = csr_matrix((data.astype(dtype), exp["geneID"][take].astype(np.int64), indptr), shape=(n, len(gene_names)))
+    exon = None
+    if "cellExpExon" in g:  # exonic part of each cellExp entry, in the order of cellExp
+        exon_values = g["cellExpExon"][:]
+        if len(exon_values) != len(exp):
+            raise ValueError(f"cellExpExon has {len(exon_values)} values, cellExp {len(exp)}.")
+        exon = csr_matrix((exon_values[take], exp["geneID"][take].astype(np.int64), indptr), shape=x_mat.shape)
+        exon.eliminate_zeros()
     x_mat.eliminate_zeros()
 
     cell_ids = cell["id"].astype(np.int64)
@@ -501,9 +545,19 @@ def _read_cells(
         },
         index=pd.Index(cell_ids.astype(str)),
     )
+    if "cellExon" in g:
+        obs["cellExon"] = g["cellExon"][:]
     obs["cell_id"] = cell_ids
     obs["region"] = pd.Categorical([region] * n)
-    adata = ad.AnnData(X=x_mat, obs=obs, var=pd.DataFrame(index=pd.Index(gene_names.astype(str))))
+    var = pd.DataFrame(index=pd.Index(gene_names.astype(str)))
+    gene = g["gene"][:]
+    for field in _GEF_GENE_FIELDS:
+        if field in gene.dtype.names:
+            values = gene[field]
+            var[field] = np.char.decode(values, "utf-8") if values.dtype.kind == "S" else values
+    if "geneExon" in g:
+        var["geneExon"] = g["geneExon"][:]
+    adata = ad.AnnData(X=x_mat, obs=obs, var=var, layers={} if exon is None else {"exon": exon})
 
     cx = cell["x"].astype(np.float64)
     cy = cell["y"].astype(np.float64)
@@ -870,7 +924,10 @@ def stereoseq_gef(
         shapes: dict[str, GeoDataFrame] = {}
         if cell_f is not None:
             adata, cell_shapes, n_fallback = _read_cells(cell_f, dataset_id=dataset_id, transform=transform)
-            adata.uns["spatialdata_io"] = meta | {"n_cells_fallback_geometry": n_fallback}
+            header = _gef_header(cell_f)
+            if "cellTypeList" in cell_f["cellBin"]:
+                header["cellTypeList"] = [str(v) for v in np.char.decode(cell_f["cellBin/cellTypeList"][:], "utf-8")]
+            adata.uns["spatialdata_io"] = meta | {"n_cells_fallback_geometry": n_fallback, "gef_header": header}
             _set_observation_unit(adata, "cell", None)
             region = f"{dataset_id}_cell_boundaries"
             tables["table"] = TableModel.parse(adata, region=region, region_key="region", instance_key="cell_id")

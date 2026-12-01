@@ -761,3 +761,68 @@ def test_gene_id_and_name_fields(tmp_path: Path) -> None:
     t2, *_ = _bins(new, 2)
     assert list(t1.var_names) == list(t2.var_names)
     np.testing.assert_array_equal(t1.X.toarray(), t2.X.toarray())
+
+
+def _with_exons(path: Path) -> dict[str, np.ndarray]:
+    """Add the fields of a SAW 8 cellbin GEF to ``path``; the exon values differ per entry, so their order shows."""
+    with h5py.File(path, "a") as f:
+        g = f["cellBin"]
+        n, gene = len(g["cell"]), g["gene"][:]
+        exon = {
+            "cellExon": np.arange(n, dtype=np.uint16) + 5,
+            "cellExpExon": np.arange(len(g["cellExp"]), dtype=np.uint16) + 1,
+            "geneExon": np.arange(len(gene), dtype=np.uint32) + 9,
+        }
+        for k, v in exon.items():
+            g.create_dataset(k, data=v)
+        g.create_dataset("cellTypeList", data=np.array([b"default", b"T cell"], dtype="S32"))
+        g.create_dataset("blockIndex", data=np.zeros(3, dtype=np.uint32))
+        f.create_group("codedCellBlock/L0")
+        f.attrs["sn"], f.attrs["offsetX"], f.attrs["geftool_ver"] = "SS2", np.array([7]), np.array([1, 1, 18])
+    return exon
+
+
+def test_exon_counts_and_header_are_kept(tmp_path: Path) -> None:
+    (tmp_path / "plain").mkdir()
+    path = _three_cells(tmp_path)
+    exon = _with_exons(path)
+    plain = stereoseq_gef(cellbin_gef=_three_cells(tmp_path / "plain")).tables["table"]
+    table = stereoseq_gef(cellbin_gef=path).tables["table"]
+    assert (table.X != plain.X).nnz == 0
+    with h5py.File(path) as f:
+        cell, exp = f["cellBin/cell"][:], f["cellBin/cellExp"][:]
+    for i, c in enumerate(cell):
+        for k in range(int(c["offset"]), int(c["offset"]) + int(c["geneCount"])):
+            assert table.layers["exon"][i, int(exp["geneID"][k])] == exon["cellExpExon"][k]
+    assert table.obs["cellExon"].tolist() == exon["cellExon"].tolist()
+    assert table.var["geneExon"].tolist() == exon["geneExon"].tolist()
+    header = table.uns["spatialdata_io"]["gef_header"]
+    assert header == {
+        **header,
+        "sn": "SS2",
+        "offsetX": 7,
+        "geftool_ver": [1, 1, 18],
+        "cellTypeList": ["default", "T cell"],
+    }
+    assert {"clusterID", "cellTypeID"} <= set(table.obs)
+    sdata = stereoseq_gef(cellbin_gef=path)
+    sdata.write(tmp_path / "s.zarr")
+    back = read_zarr(tmp_path / "s.zarr").tables["table"]
+    assert (back.layers["exon"] != table.layers["exon"]).nnz == 0
+
+
+@pytest.mark.parametrize("name", ["cellBin/newThing", "extra/x"])
+def test_a_field_the_reader_does_not_know_is_refused(tmp_path: Path, name: str) -> None:
+    path = _three_cells(tmp_path)
+    with h5py.File(path, "a") as f:
+        f.create_dataset(name, data=np.zeros(2))
+    with pytest.raises(ValueError, match="does not keep"):
+        stereoseq_gef(cellbin_gef=path)
+
+
+def test_exon_values_of_another_length_are_refused(tmp_path: Path) -> None:
+    path = _three_cells(tmp_path)
+    with h5py.File(path, "a") as f:
+        f["cellBin"].create_dataset("cellExpExon", data=np.zeros(1, dtype=np.uint16))
+    with pytest.raises(ValueError, match="cellExpExon has 1 values"):
+        stereoseq_gef(cellbin_gef=path)
