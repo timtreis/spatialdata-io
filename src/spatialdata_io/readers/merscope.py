@@ -372,6 +372,10 @@ def _get_points(transcript_path: Path, transformations: dict[str, BaseTransforma
     # partition, which both forces repeated recomputation downstream and can silently turn genes that
     # are absent from the first partition into NaN. Computing the categories once here avoids both.
     transcript_df[MerscopeKeys.GENE_KEY] = transcript_df[MerscopeKeys.GENE_KEY].astype("category").cat.as_known()
+    # the file's own x / y (positions in the FOV's pixels): PointsModel would drop them for global_x / global_y
+    header = list(transcript_df.columns)
+    own = {c: f"{c}_deposited" for c in ("x", "y", "z") if c in header}
+    transcript_df = transcript_df.rename(columns=own)
     transcripts = PointsModel.parse(
         transcript_df,
         coordinates={"x": MerscopeKeys.GLOBAL_X, "y": MerscopeKeys.GLOBAL_Y, "z": MerscopeKeys.GLOBAL_Z},
@@ -382,9 +386,9 @@ def _get_points(transcript_path: Path, transformations: dict[str, BaseTransforma
         sort=True,
     )
     _check_columns_kept(
-        list(transcript_df.columns),
+        header,
         transcripts,
-        renamed={MerscopeKeys.GLOBAL_X: "x", MerscopeKeys.GLOBAL_Y: "y", MerscopeKeys.GLOBAL_Z: "z"},
+        renamed=own | {MerscopeKeys.GLOBAL_X: "x", MerscopeKeys.GLOBAL_Y: "y", MerscopeKeys.GLOBAL_Z: "z"},
         file=transcript_path.name,
     )
     return transcripts

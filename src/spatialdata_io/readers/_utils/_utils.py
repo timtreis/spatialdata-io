@@ -246,9 +246,14 @@ def _check_columns_kept(columns: Iterable[str], points: Any, *, renamed: Mapping
     """
     columns = list(columns)
     stored = set(points.columns)
+    taken = set(renamed.values())
     # pandas names an unnamed (index) column "Unnamed: 0", pyarrow ""
+    unnamed = {"", "Unnamed: 0"}
     lost = [
-        c for c in columns if not {renamed.get(c, c), *(["", "Unnamed: 0"] if c in ("", "Unnamed: 0") else [])} & stored
+        c
+        for c in columns
+        if not ({renamed.get(c, c)} | (unnamed if c in unnamed else set())) & stored
+        or (c in taken and c not in renamed)  # another column is stored under this name
     ]
     if lost:
         raise ValueError(

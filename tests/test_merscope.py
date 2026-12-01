@@ -501,3 +501,42 @@ def test_gzipped_table_cut_mid_row_is_refused(tmp_path: Path) -> None:
         _check_not_truncated(f)
     f.write_bytes(gzip.compress(b"a,b,c\n1,2,3\n"))
     _check_not_truncated(f)
+
+
+@pytest.mark.parametrize("extra", [{}, {"z": [5.0, 6.0, 7.0]}])
+def test_the_files_own_x_and_y_are_kept(tmp_path: Path, extra: dict[str, list[float]]) -> None:
+    # a Vizgen export holds global_x / global_y in um and x / y in pixels of the FOV; only the first pair was stored
+    from spatialdata.transformations import Identity
+
+    from spatialdata_io.readers.merscope import _get_points
+
+    df = pd.DataFrame(
+        {
+            "barcode_id": [1, 2, 3],
+            "global_x": [10.0, 20.0, 30.0],
+            "global_y": [1.0, 2.0, 3.0],
+            "global_z": [0.0, 1.0, 2.0],
+            "x": [314.5, 176.0, 99.0],
+            "y": [477.5, 656.0, 12.0],
+            "fov": [0, 0, 1],
+            "gene": ["A", "B", "A"],
+            **extra,
+        }
+    )
+    path = tmp_path / "detected_transcripts.csv"
+    df.to_csv(path)
+    points = _get_points(path, {"global": Identity()}).compute()
+    for c in ("x", "y", "z"):
+        assert points[c].tolist() == df[f"global_{c}"].tolist()
+        if c in df:
+            assert points[f"{c}_deposited"].tolist() == df[c].tolist()
+    assert "Unnamed: 0" in points and {"barcode_id", "fov", "gene"} <= set(points)
+
+
+def test_a_second_column_under_a_taken_name_is_lost(tmp_path: Path) -> None:
+    from spatialdata_io.readers._utils._utils import _check_columns_kept
+
+    points = pd.DataFrame(columns=["x", "y", "gene"])
+    with pytest.raises(ValueError, match=r"\['x'\] are not in the stored points"):
+        _check_columns_kept(["global_x", "x", "gene"], points, renamed={"global_x": "x"})
+    _check_columns_kept(["global_x", "gene"], points, renamed={"global_x": "x"})
