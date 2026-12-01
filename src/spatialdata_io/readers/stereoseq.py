@@ -811,6 +811,8 @@ def _read_bins(
 
     region = f"{dataset_id}_{_bin_name(bin_size, resolution_nm)}"
     adata, squares = _bins_table(bins, x_mat, var_names, bin_size, region, transform)
+    if "geneID" in gene.dtype.names:
+        adata.var["geneID"] = np.char.decode(gene["geneID"], "utf-8")
     return adata, squares, gef_kind, "precomputed" if precomputed else "aggregated_from_bin1"
 
 

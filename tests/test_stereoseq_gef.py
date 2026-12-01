@@ -761,6 +761,9 @@ def test_gene_id_and_name_fields(tmp_path: Path) -> None:
     t2, *_ = _bins(new, 2)
     assert list(t1.var_names) == list(t2.var_names)
     np.testing.assert_array_equal(t1.X.toarray(), t2.X.toarray())
+    for size in (1, 2, 3):  # bin1, a precomputed group with its own gene table, an aggregated one
+        t, *_ = _bins(new, size)
+        assert t.var["geneID"].tolist() == ["ID" + g for g in t.var_names]
 
 
 def _with_exons(path: Path) -> dict[str, np.ndarray]:
@@ -867,3 +870,29 @@ def test_exon_values_of_another_length_are_refused(tmp_path: Path) -> None:
         f["cellBin"].create_dataset("cellExpExon", data=np.zeros(1, dtype=np.uint16))
     with pytest.raises(ValueError, match="cellExpExon has 1 values"):
         stereoseq_gef(cellbin_gef=path)
+
+
+# no real bin GEF with geneID was seen when this was written: the fields are those geftool writes (geneID + geneName)
+@pytest.mark.parametrize("bin_size", [1, 50])
+@pytest.mark.parametrize("write", [False, True])
+def test_bin_gef_keeps_the_deposited_gene_id(tmp_path: Path, bin_size: int, write: bool) -> None:
+    path = _tissue(tmp_path)
+    with h5py.File(path, "r+") as f:
+        old = f["geneExp/bin1/gene"][:]
+        gene = np.zeros(len(old), dtype=[("geneID", "S64"), ("geneName", "S64"), ("offset", "<u4"), ("count", "<u4")])
+        # ids in another order than the names, so that a sort or a lookup by name would show
+        ids = [f"ENSG{len(old) - i:011d}".encode() for i in range(len(old))]
+        gene["geneID"], gene["geneName"] = ids, old["gene"]
+        gene["offset"], gene["count"] = old["offset"], old["count"]
+        del f["geneExp/bin1/gene"]
+        f["geneExp/bin1"].create_dataset("gene", data=gene)
+    table = stereoseq_gef(path, bin_size=bin_size).tables["table"]
+    assert table.var["geneID"].tolist() == [i.decode() for i in ids]
+    assert table.var_names.tolist() == [g.decode() for g in old["gene"]]
+    if write:
+        stereoseq_gef(path, bin_size=bin_size).write(tmp_path / "s.zarr")
+        assert read_zarr(tmp_path / "s.zarr").tables["table"].var["geneID"].tolist() == [i.decode() for i in ids]
+
+
+def test_bin_gef_without_gene_id_gets_no_such_column(tmp_path: Path) -> None:
+    assert "geneID" not in stereoseq_gef(_tissue(tmp_path), bin_size=1).tables["table"].var
