@@ -583,6 +583,28 @@ def _assert_arrays_equal_sampled(a: ArrayLike, b: ArrayLike, n: int = 1000) -> N
     np.testing.assert_array_equal(np.asarray(a[idx]), np.asarray(b[idx]))
 
 
+def _rows_by_id(ids: ArrayLike, wanted: ArrayLike, where: str) -> np.ndarray | None:
+    """The row of ``ids`` for each of ``wanted``, None if they are equal as they are.
+
+    All ids are compared: a sample would miss a few rows in another place.
+
+    Raises
+    ------
+    ValueError
+        If the two don't hold the same ids, each once: the values could not be joined to their cells.
+    """
+    have, want = pd.Index(np.asarray(ids).astype(str)), pd.Index(np.asarray(wanted).astype(str))
+    if have.is_unique and have.equals(want):
+        return None
+    if len(have) != len(want) or not have.is_unique or not want.is_unique or len(have.difference(want)):
+        raise ValueError(
+            f"The cell_id column of {where} and the cells of the matrix are not the same cells: {len(have)} and "
+            f"{len(want)} rows, {have.nunique()} and {want.nunique()} different ids, "
+            f"{len(have.intersection(want))} in both. They may belong to different segmentations."
+        )
+    return have.get_indexer(want)
+
+
 def _decode_cell_id_column(cell_id_column: pd.Series) -> pd.Series:
     if len(cell_id_column) and isinstance(cell_id_column.iloc[0], bytes):
         return cell_id_column.str.decode("utf-8")
@@ -1153,7 +1175,11 @@ def _get_tables_and_circles(
         metadata = cells_zarr_ctx.get_cell_metadata(path)
     else:
         metadata = _read_cell_metadata(path)
-    _assert_arrays_equal_sampled(metadata[XeniumKeys.CELL_ID].astype(str).values, adata.obs_names.values)
+    order = _rows_by_id(metadata[XeniumKeys.CELL_ID].astype(str), adata.obs_names, XeniumKeys.CELL_METADATA_FILE)
+    if order is not None:  # the same cells in another order (GSE334605): the matrix order is kept
+        logging.info(f"{XeniumKeys.CELL_METADATA_FILE} lists the cells in another order; joined by cell_id.")
+        metadata = metadata.iloc[order].reset_index(drop=True)
+        adata.uns["spatialdata_io"] = {"cells_reordered_by_id": True}
     circ = metadata[[XeniumKeys.CELL_X, XeniumKeys.CELL_Y]].to_numpy()
     adata.obsm["spatial"] = circ
     metadata.drop([XeniumKeys.CELL_X, XeniumKeys.CELL_Y], axis=1, inplace=True)
@@ -1179,16 +1205,9 @@ def _get_tables_and_circles(
     # Add z_level and nucleus_count from cell_summary (unavailable for v < 1.3.0 and CSV-only bundles).
     cell_summary = cells_zarr_ctx.get_cell_summary() if cells_zarr_ctx is not None else None
     if cell_summary is not None:
-        try:
-            _assert_arrays_equal_sampled(cell_summary[XeniumKeys.CELL_ID].values, table.obs[XeniumKeys.CELL_ID].values)
-        except AssertionError:
-            warnings.warn(
-                'The "cell_id" column in the cells metadata table does not match the "cell_id" column in the annotation'
-                " table. This could be due to trying to read a new version that is not supported yet. Please "
-                "report this issue.",
-                UserWarning,
-                stacklevel=2,
-            )
+        order = _rows_by_id(cell_summary[XeniumKeys.CELL_ID], table.obs_names, "cell_summary of cells.zarr.zip")
+        if order is not None:
+            cell_summary = cell_summary.iloc[order]
         for col_key in (XeniumKeys.Z_LEVEL, XeniumKeys.NUCLEUS_COUNT):
             if str(col_key) in cell_summary.columns:
                 table.obs[str(col_key)] = cell_summary[str(col_key)].values
