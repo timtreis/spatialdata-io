@@ -463,19 +463,27 @@ _GEF_NOT_READ = {
     "blockIndex": "spatial index of the cells",
     "blockSize": "spatial index of the cells",
 }
-# root attributes kept in uns; geftool_ver is a vector, kept as text
-_GEF_HEADER = ("sn", "version", "bin_type", "offsetX", "offsetY", "maxX", "maxY", "geftool_ver")
 _GEF_GROUPS_NOT_READ = {"codedCellBlock": "rendering tiles of the cell borders"}
 
 
+def _attrs(obj: h5py.HLObject) -> dict[str, Any]:
+    """Every attribute of ``obj``: a one-element value as a scalar, a longer one as a list, bytes as text."""
+    out = {}
+    for key in obj.attrs:
+        values = [
+            v.decode("utf-8").rstrip("\x00") if isinstance(v, bytes) else v
+            for v in np.asarray(obj.attrs[key]).reshape(-1).tolist()
+        ]
+        out[key] = values[0] if len(values) == 1 else values
+    return out
+
+
 def _gef_header(f: h5py.File) -> dict[str, Any]:
-    """The root attributes of a GEF, scalars as scalars and vectors as lists."""
-    header = {}
-    for key in _GEF_HEADER:
-        if key in f.attrs:
-            value = np.asarray(f.attrs[key])
-            header[key] = value.reshape(-1).tolist() if value.size > 1 else _gef_attr(f, key)
-    return {k: v for k, v in header.items() if v is not None}
+    """All attributes of a cellbin GEF: the root's, and those of ``cellBin`` and its datasets under ``cellBin``."""
+    g = f["cellBin"]
+    header = _attrs(f)
+    below = _attrs(g) | {name: attrs for name in g if (attrs := _attrs(g[name]))}
+    return header | ({"cellBin": below} if below else {})
 
 
 def _gene_exon_note(adata: ad.AnnData) -> str | None:

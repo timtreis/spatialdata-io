@@ -811,6 +811,29 @@ def test_exon_counts_and_header_are_kept(tmp_path: Path) -> None:
     assert (back.layers["exon"] != table.layers["exon"]).nnz == 0
 
 
+def test_every_attribute_is_kept(tmp_path: Path) -> None:
+    path = _three_cells(tmp_path)
+    with h5py.File(path, "a") as f:
+        f.attrs["omics"] = np.array([b"Transcriptomics"], dtype="S32")
+        f.attrs["somethingNew"] = np.array([1.5, 2.5])
+        f["cellBin"].attrs["note"] = "x"
+        f["cellBin/cell"].attrs["medianArea"] = np.array([396.0], dtype=np.float32)
+        f["cellBin/geneExp"] = np.zeros(1)
+        f["cellBin/geneExp"].attrs["maxCount"] = np.array([182], dtype=np.uint16)
+    sdata = stereoseq_gef(cellbin_gef=path)
+    header = sdata.tables["table"].uns["spatialdata_io"]["gef_header"]
+    assert header == {
+        "resolution": 500,
+        "omics": "Transcriptomics",
+        "somethingNew": [1.5, 2.5],
+        "cellBin": {"note": "x", "cell": {"medianArea": 396.0}, "geneExp": {"maxCount": 182}},
+    }
+    sdata.write(tmp_path / "s.zarr")
+    back = read_zarr(tmp_path / "s.zarr").tables["table"].uns["spatialdata_io"]["gef_header"]
+    assert back["omics"] == "Transcriptomics" and list(back["somethingNew"]) == [1.5, 2.5]
+    assert back["cellBin"]["geneExp"]["maxCount"] == 182
+
+
 def test_a_wrapped_gene_exon_is_counted(tmp_path: Path) -> None:
     square = np.array([[-2, -2], [2, -2], [2, 2], [-2, 2]])
     path = write_cellbin(
