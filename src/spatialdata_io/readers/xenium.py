@@ -1234,7 +1234,7 @@ def _get_tables_and_circles(
     if order is not None:  # the same cells in another order (GSE334605): the matrix order is kept
         logging.info(f"{XeniumKeys.CELL_METADATA_FILE} lists the cells in another order; joined by cell_id.")
         metadata = metadata.iloc[order].reset_index(drop=True)
-        adata.uns["spatialdata_io"] = {"cells_reordered_by_id": True}
+        adata.uns.setdefault("spatialdata_io", {})["cells_reordered_by_id"] = True
     circ = metadata[[XeniumKeys.CELL_X, XeniumKeys.CELL_Y]].to_numpy()
     adata.obsm["spatial"] = circ
     metadata.drop([XeniumKeys.CELL_X, XeniumKeys.CELL_Y], axis=1, inplace=True)
