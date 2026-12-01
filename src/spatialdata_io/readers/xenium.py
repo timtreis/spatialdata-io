@@ -527,8 +527,17 @@ def xenium(
                 polys = _zarr_polygons(cells_zarr_ctx, 0 if is_nucleus else 1, specs)
             else:
                 polys = _get_polygons(
-                    path, pq_file, csv_file, specs, indices_mapping=indices_mapping, is_nucleus=is_nucleus
+                    path,
+                    pq_file,
+                    csv_file,
+                    specs,
+                    indices_mapping=indices_mapping,
+                    is_nucleus=is_nucleus,
+                    joined=(joined := {}),
                 )
+                if joined and table is not None:
+                    note = table.uns.setdefault("spatialdata_io", {}).setdefault("split_polygons_joined", {})
+                    note[f"{name}_boundaries"] = joined
         if want_labels:
             if masks:
                 labels[f"{name}_labels"] = _get_labels(
@@ -638,6 +647,38 @@ def _cell_id_to_label_index(indices_mapping: pd.DataFrame) -> pd.Series:
     return indices_mapping.set_index("cell_id")["label_index"]
 
 
+def _join_rings(ids: pa.ChunkedArray, coords: np.ndarray) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """The row order that joins polygons whose rows lie in two places, and the ids of those polygons.
+
+    A file written in shuffled chunks (GSE334605) has polygons cut at a chunk's edge. The order of the two pieces is
+    proved by the ring: exactly one order has its first vertex equal to its last. ``(None, None)`` if a polygon has more
+    pieces, if a piece is a ring of its own, or if both orders close or neither does. The joined polygon takes the place
+    of its first piece.
+    """
+    codes, names = pd.factorize(ids.to_pandas())
+    starts = np.flatnonzero(np.concatenate([[True], codes[1:] != codes[:-1]]))
+    ends = np.concatenate([starts[1:], [len(codes)]])
+    runs = pd.Series(np.arange(len(starts))).groupby(codes[starts]).agg(["size", "first", "last"])
+    cut = runs[runs["size"] > 1]
+    if (cut["size"] > 2).any():
+        return None, None
+
+    def same(a: int, b: int) -> bool:
+        return bool((coords[a] == coords[b]).all())
+
+    parts = [np.arange(s, e) for s, e in zip(starts, ends, strict=True)]
+    for a, b in zip(cut["first"], cut["last"], strict=True):
+        (sa, ea), (sb, eb) = (starts[a], ends[a]), (starts[b], ends[b])
+        if any(e - s > 1 and same(s, e - 1) for s, e in ((sa, ea), (sb, eb))):
+            return None, None
+        forward, backward = same(sa, eb - 1), same(sb, ea - 1)
+        if forward == backward:
+            return None, None
+        parts[a] = np.concatenate([parts[a], parts[b]] if forward else [parts[b], parts[a]])
+        parts[b] = parts[b][:0]
+    return np.concatenate(parts), np.asarray(names)[cut.index.to_numpy()].astype(str)
+
+
 def _get_polygons(
     path: Path,
     file: str,
@@ -645,6 +686,7 @@ def _get_polygons(
     specs: dict[str, Any],
     indices_mapping: pd.DataFrame | None = None,
     is_nucleus: bool = False,
+    joined: dict[str, Any] | None = None,
 ) -> GeoDataFrame | None:
     """Parse boundary polygons from a parquet file.
 
@@ -722,12 +764,21 @@ def _get_polygons(
         change_mask = pc.not_equal(id_col.slice(0, n - 1), id_col.slice(1)).to_numpy(zero_copy_only=False)
     group_starts = np.where(np.concatenate([[True], change_mask]))[0]
     n_unique_ids = pc.count_distinct(id_col).as_py()
+    split: np.ndarray | None = None
     if len(group_starts) != n_unique_ids:
-        raise ValueError(
-            f"In {file}, rows belonging to the same polygon must be contiguous. "
-            f"Expected {n_unique_ids} group starts, but found {len(group_starts)}. "
-            f"This indicates non-consecutive polygon rows."
-        )
+        # without label_id, a mapping is applied by position, which a file written in pieces can't promise
+        rows, split = (None, None) if indices_mapping is not None and not has_label_id else _join_rings(id_col, coords)
+        if rows is None:
+            raise ValueError(
+                f"In {file}, rows belonging to the same polygon must be contiguous. "
+                f"Expected {n_unique_ids} group starts, but found {len(group_starts)}. "
+                f"This indicates non-consecutive polygon rows."
+            )
+        coords, id_col = coords[rows], id_col.take(pa.array(rows))
+        if has_label_id:
+            id_arr = id_col.to_numpy()
+        codes = pd.factorize(id_col.to_pandas())[0]
+        group_starts = np.where(np.concatenate([[True], codes[1:] != codes[:-1]]))[0]
 
     group_ends = np.concatenate([group_starts[1:], [n]])
 
@@ -756,6 +807,10 @@ def _get_polygons(
     geom_offsets = np.arange(len(group_starts) + 1)  # [0, 1, 2, ..., n_polygons]
 
     geoms = from_ragged_array(GeometryType.POLYGON, coords, offsets=(ring_offsets, geom_offsets))
+    if split is not None and joined is not None:
+        ids = pd.Series(id_col.take(pa.array(group_starts)).to_pandas().astype(str).to_numpy())
+        bad = ids[ids.isin(split) & ~shapely.is_valid(geoms)]  # kept as deposited, not repaired
+        joined |= {"n": len(split), "ids": sorted(split), "invalid": sorted(bad)}
 
     if indices_mapping is not None and not has_label_id and is_nucleus:
         # Xenium 2.0.0 early builds: parquet lacks label_id and groups nucleus boundaries by

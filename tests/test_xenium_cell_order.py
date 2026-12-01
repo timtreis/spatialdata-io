@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import scipy.sparse as sp
+from spatialdata import read_zarr
 
 from spatialdata_io import xenium
 from spatialdata_io.readers.xenium import cell_id_str_from_prefix_suffix_uint32
@@ -133,3 +134,104 @@ def test_the_cell_summary_is_joined_by_id(tmp_path: Path, case: str) -> None:
     table, _ = _get_tables_and_circles(_bundle(tmp_path, ids, ids), specs, Zarr())  # type: ignore[arg-type]
     assert table.obs["z_level"].tolist() == list(range(N))
     assert table.obs["nucleus_count"].tolist() == list(range(0, 2 * N, 2))
+
+
+# a polygon whose rows lie in two places (GSE334605: the file was written in shuffled chunks)
+
+
+def _cells(path: Path) -> pd.DataFrame:
+    return pd.read_parquet(path / "cell_boundaries.parquet")
+
+
+def _rewrite(path: Path, rows: list[int]) -> None:
+    _cells(path).iloc[rows].reset_index(drop=True).to_parquet(path / "cell_boundaries.parquet")
+
+
+def _joined(sdata) -> dict:  # type: ignore[type-arg]
+    return sdata.tables["table"].uns.get("spatialdata_io", {}).get("split_polygons_joined", {})
+
+
+# cell i has the rows 4i to 4i + 3; cell 10 is cut after its first, second or third vertex
+REST = [r for r in range(4 * N) if r // 4 != 10]
+CUTS = {
+    "tail at the end": lambda k: [*REST[:40], *range(40, 40 + k), *REST[40:], *range(40 + k, 44)],
+    "tail first": lambda k: [*range(40 + k, 44), *REST, *range(40, 40 + k)],
+}
+
+
+@pytest.mark.parametrize("label_id", [True, False])
+@pytest.mark.parametrize("k", [1, 2, 3])
+@pytest.mark.parametrize("cut", CUTS)
+def test_a_split_polygon_is_joined(tmp_path: Path, cut: str, k: int, label_id: bool) -> None:
+    ids = _ids(N)
+    _bundle(tmp_path, ids, ids)
+    if not label_id:
+        _cells(tmp_path).drop(columns="label_id").to_parquet(tmp_path / "cell_boundaries.parquet")
+    whole = xenium(tmp_path, **OFF).shapes["cell_boundaries"]
+    _rewrite(tmp_path, CUTS[cut](k))
+    sdata = xenium(tmp_path, **OFF)
+    got = sdata.shapes["cell_boundaries"]
+    assert len(got) == N
+    assert got.geometry.loc[ids].geom_equals_exact(whole.geometry.loc[ids], 0).all()
+    assert _joined(sdata)["cell_boundaries"] == {"n": 1, "ids": ["11" if label_id else ids[10]], "invalid": []}
+    sdata.write(tmp_path / "s.zarr")
+    assert (
+        read_zarr(tmp_path / "s.zarr")
+        .tables["table"]
+        .uns["spatialdata_io"]["split_polygons_joined"]["cell_boundaries"]["n"]
+        == 1
+    )
+
+
+def test_nothing_is_recorded_for_a_whole_file(tmp_path: Path) -> None:
+    ids = _ids(N)
+    assert _joined(xenium(_bundle(tmp_path, ids, ids), **OFF)) == {}
+
+
+def _pieces(a: list[tuple[int, int]], b: list[tuple[int, int]], path: Path) -> None:
+    df = _cells(path)
+    other = df[df.label_id != 11]
+    piece = [
+        pd.DataFrame(
+            {
+                "cell_id": df.cell_id.iat[40],
+                "vertex_x": [float(x) for x, _ in p],
+                "vertex_y": [float(y) for _, y in p],
+                "label_id": 11,
+            }
+        )
+        for p in (a, b)
+    ]
+    pd.concat([piece[0], other, piece[1]], ignore_index=True).to_parquet(path / "cell_boundaries.parquet")
+
+
+REFUSED = {
+    "both orders close": ([(0, 0), (1, 0), (1, 1)], [(1, 1), (0, 1), (0, 0)]),
+    "neither order closes": ([(0, 0), (1, 0)], [(1, 1), (0, 1)]),
+    "two rings of their own": ([(0, 0), (1, 0), (1, 1), (0, 0)], [(0, 0), (5, 0), (5, 5), (0, 0)]),
+}
+
+
+@pytest.mark.parametrize("case", REFUSED)
+def test_pieces_whose_order_is_not_proved_are_refused(tmp_path: Path, case: str) -> None:
+    ids = _ids(N)
+    _pieces(*REFUSED[case], _bundle(tmp_path, ids, ids))
+    with pytest.raises(ValueError, match="contiguous"):
+        xenium(tmp_path, **OFF)
+
+
+def test_three_pieces_are_refused(tmp_path: Path) -> None:
+    ids = _ids(N)
+    _bundle(tmp_path, ids, ids)
+    _rewrite(tmp_path, [40, *REST[:8], 41, *REST[8:], 42, 43])
+    with pytest.raises(ValueError, match="contiguous"):
+        xenium(tmp_path, **OFF)
+
+
+def test_an_invalid_ring_is_kept_as_deposited_and_named(tmp_path: Path) -> None:
+    ids = _ids(N)
+    bow = [(0, 0), (2, 2), (2, 0), (0, 2), (0, 0)]  # crosses itself
+    _pieces(bow[:2], bow[2:], _bundle(tmp_path, ids, ids))
+    sdata = xenium(tmp_path, **OFF)
+    assert list(sdata.shapes["cell_boundaries"].geometry.loc[ids[10]].exterior.coords) == bow
+    assert _joined(sdata)["cell_boundaries"] == {"n": 1, "ids": ["11"], "invalid": ["11"]}
