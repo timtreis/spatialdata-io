@@ -209,7 +209,15 @@ def _element_name(base: str, fovs: set[int] | None, *, max_listed: int = 8) -> s
 # ---------------------------------------------------------------------------
 
 
-_READER_TRANSCRIPT_COLUMNS = ("x", "y", "z_plane", "unique_cell_id", "global_cell_id")  # the reader adds these
+_READER_TRANSCRIPT_COLUMNS = (
+    "x",
+    "y",
+    "z_plane",
+    "unique_cell_id",
+    "global_cell_id",
+    "x_global_px_deposited",
+    "y_global_px_deposited",
+)  # the reader adds these
 
 
 def _transcript_header(columns: list[str], src: Path) -> list[str]:
@@ -613,6 +621,8 @@ class CosMxDatasetReader:
         the per-FOV local columns are not available.
         """
         if {"x_local_px", "y_local_px", "fov"}.issubset(df.columns):
+            # the placement overwrites the deposited positions: kept under another name
+            df = df.assign(**{f"{c}_deposited": df[c] for c in ("x_global_px", "y_global_px") if c in df.columns})
             return place_local_in_fov_grid(df, self.fov_locs, fov_height=self._fov_height)
         logger.warning(
             "[transcripts] No local px columns found — using raw global "

@@ -2989,6 +2989,35 @@ class TestTranscriptColumnsAreKept:
         assert "transcript_columns_renamed" not in sdata.attrs["cosmx"]
 
     @pytest.mark.parametrize("big", [False, True])
+    def test_the_deposited_global_positions_are_kept(self, tmp_path, big, monkeypatch):
+        # deposited positions that differ from the stitched ones, which the reader writes to x_global_px / y_global_px
+        df, sdata = self._read(
+            tmp_path,
+            big,
+            monkeypatch,
+            x_global_px=lambda n: np.arange(n) + 0.25,
+            y_global_px=lambda n: np.arange(n) + 1000,
+        )
+        (name,) = sdata.points
+        points = sdata.points[name].compute().sort_values(["fov", "cell_ID"])
+        df = df.sort_values(["fov", "cell_ID"])
+        assert np.array_equal(points["x_global_px_deposited"], df["x_global_px"])
+        assert np.array_equal(points["y_global_px_deposited"], df["y_global_px"])
+        assert not np.array_equal(points["x_global_px"], df["x_global_px"])
+
+    @pytest.mark.parametrize("missing", ["x_local_px", "y_local_px"])
+    def test_positions_that_are_not_overwritten_have_no_second_column(self, tmp_path, missing, monkeypatch):
+        import spatialdata_io as sdio
+
+        (tmp_path / "in").mkdir()
+        root = TestTranscriptAlignmentE2E._build(tmp_path / "in", "S0", 0.0)
+        (src,) = root.glob("*_tx_file.csv.gz")
+        _write_csv(src, pd.read_csv(src).drop(columns=missing), compress=True)
+        sdata = sdio.cosmx(root, n_workers=1, read_transcripts=True, read_proteins=False, polygons_as_labels=False)
+        (points,) = sdata.points.values()
+        assert not [c for c in points.columns if c.endswith("_deposited")]
+
+    @pytest.mark.parametrize("big", [False, True])
     @pytest.mark.parametrize("z", [0.5, float("nan")])
     def test_a_z_that_is_no_plane_index_is_refused(self, tmp_path, big, z, monkeypatch):
         with pytest.raises(ValueError, match="plane index"):
