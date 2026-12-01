@@ -2940,3 +2940,73 @@ def test_vendor_frame_offset_is_recorded_when_one_translation():
     assert info["offset_px"] == [0.0, 4256.0] and info["columns"] == ["CenterX_global_px", "CenterY_global_px"]
     obs["CenterY_global_px"] = obs["fov"].map(fov_locs["ymin"]) + obs["CenterY_local_px"]  # mirrored: no translation
     assert "offset_px" not in _vendor_frame_offset(obs, fov_locs, 4256.0)
+
+
+class TestTranscriptColumnsAreKept:
+    """No column of the transcript file is dropped without an error (`z` was, spatialdata's 2D points ignore it)."""
+
+    def _read(self, tmp_path, big, monkeypatch, **columns):
+        import spatialdata_io as sdio
+        from spatialdata_io.readers.cosmx import _reader
+
+        (tmp_path / "in").mkdir()
+        root = TestTranscriptAlignmentE2E._build(tmp_path / "in", "S0", 0.0)
+        (src,) = root.glob("*_tx_file.csv.gz")
+        df = pd.read_csv(src)
+        for name, value in columns.items():
+            df[name] = value(len(df)) if callable(value) else value
+        _write_csv(src, df, compress=True)
+        monkeypatch.setattr(_reader, "_maybe_warn_big_file", lambda *a, **kw: big)
+        sdata = sdio.cosmx(root, n_workers=1, read_transcripts=True, read_proteins=False, polygons_as_labels=False)
+        return df, sdata
+
+    @pytest.mark.parametrize("big", [False, True])
+    def test_z_is_kept_as_z_plane(self, tmp_path, big, monkeypatch):
+        df, sdata = self._read(tmp_path, big, monkeypatch, z=lambda n: np.arange(n) % 9)
+        (name,) = sdata.points
+        points = sdata.points[name].compute()
+        assert points["z_plane"].dtype.kind == "i" and "z" not in points
+        assert np.array_equal(
+            points.sort_values(["fov", "cell_ID"])["z_plane"], df.sort_values(["fov", "cell_ID"])["z"]
+        )
+        assert sdata.attrs["cosmx"]["transcript_columns_renamed"] == {name: {"z_plane": "z"}}
+
+    def test_z_plane_survives_writing(self, tmp_path, monkeypatch):
+        import spatialdata as sd
+
+        df, sdata = self._read(tmp_path, False, monkeypatch, z=lambda n: np.arange(n) % 9)
+        sdata.write(tmp_path / "s.zarr")
+        back = sd.read_zarr(tmp_path / "s.zarr")
+        (name,) = back.points
+        assert sorted(back.points[name].compute()["z_plane"]) == sorted(df["z"])
+        assert back.attrs["cosmx"]["transcript_columns_renamed"] == {name: {"z_plane": "z"}}
+
+    @pytest.mark.parametrize("big", [False, True])
+    def test_every_column_of_the_file_is_in_the_points(self, tmp_path, big, monkeypatch):
+        df, sdata = self._read(tmp_path, big, monkeypatch, CellComp="Nuclear", codeword=7)
+        (name,) = sdata.points
+        assert set(df.columns) <= set(sdata.points[name].columns)
+        assert "transcript_columns_renamed" not in sdata.attrs["cosmx"]
+
+    @pytest.mark.parametrize("big", [False, True])
+    @pytest.mark.parametrize("z", [0.5, float("nan")])
+    def test_a_z_that_is_no_plane_index_is_refused(self, tmp_path, big, z, monkeypatch):
+        with pytest.raises(ValueError, match="plane index"):
+            self._read(tmp_path, big, monkeypatch, z=lambda n: np.where(np.arange(n) == 0, z, 1.0))
+
+    @pytest.mark.parametrize("big", [False, True])
+    @pytest.mark.parametrize("name", ["x", "y", "z_plane", "global_cell_id"])
+    def test_a_column_the_reader_would_overwrite_is_refused(self, tmp_path, big, name, monkeypatch):
+        with pytest.raises(ValueError, match="overwritten"):
+            self._read(tmp_path, big, monkeypatch, **{name: 1})
+
+
+def test_a_transcript_column_lost_by_the_parser_is_refused(monkeypatch):
+    from spatialdata_io.readers._utils._utils import _check_columns_kept
+
+    points = pd.DataFrame(columns=["x", "y", "gene"])
+    _check_columns_kept(["", "gene", "a"], pd.DataFrame(columns=["", "x", "gene", "b"]), renamed={"a": "b"})
+    with pytest.raises(ValueError, match=r"\['z'\] are not in the stored points"):
+        _check_columns_kept(["gene", "z"], points, renamed={})
+    with pytest.raises(ValueError, match="Unnamed: 0"):
+        _check_columns_kept(["gene", "Unnamed: 0"], points, renamed={})

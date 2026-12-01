@@ -49,6 +49,7 @@ from spatialdata_io._utils import deprecation_alias
 from spatialdata_io.readers._atera_common import _tiled_imread
 from spatialdata_io.readers._utils._features import split_by_feature_type
 from spatialdata_io.readers._utils._utils import (
+    _check_columns_kept,
     _initialize_raster_models_kwargs,
     _set_observation_unit,
     _set_reader_metadata,
@@ -960,6 +961,12 @@ def _get_points(path: Path, specs: dict[str, Any]) -> pa.Table:
         instance_key=XeniumKeys.CELL_ID if XeniumKeys.CELL_ID in table.columns else None,
         transformations={"global": transform},
         sort=True,
+    )
+    _check_columns_kept(
+        list(table.columns),
+        points,
+        renamed={XeniumKeys.TRANSCRIPTS_X: "x", XeniumKeys.TRANSCRIPTS_Y: "y", XeniumKeys.TRANSCRIPTS_Z: "z"},
+        file="transcripts",
     )
     return points
 

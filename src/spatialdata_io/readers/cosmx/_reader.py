@@ -50,7 +50,7 @@ from spatialdata.transformations import Scale, Sequence, Translation, get_transf
 from spatialdata_io._constants._constants import CosmxKeys
 from spatialdata_io._docs import inject_docs
 from spatialdata_io.readers._utils._features import COSMX_NAME_RULES, feature_types_by_name, split_by_feature_type
-from spatialdata_io.readers._utils._utils import _set_observation_unit, _set_reader_metadata
+from spatialdata_io.readers._utils._utils import _check_columns_kept, _set_observation_unit, _set_reader_metadata
 
 from ._discovery import (
     _infer_dataset_id,
@@ -207,6 +207,16 @@ def _element_name(base: str, fovs: set[int] | None, *, max_listed: int = 8) -> s
 # ---------------------------------------------------------------------------
 # Table helpers
 # ---------------------------------------------------------------------------
+
+
+_READER_TRANSCRIPT_COLUMNS = ("x", "y", "z_plane", "unique_cell_id", "global_cell_id")  # the reader adds these
+
+
+def _transcript_header(columns: list[str], src: Path) -> list[str]:
+    """``columns`` of a transcript file; raises when the reader's own columns would overwrite some of them."""
+    if taken := sorted(set(columns) & set(_READER_TRANSCRIPT_COLUMNS)):
+        raise ValueError(f"{src.name}: transcript columns {taken} would be overwritten by the reader's own columns.")
+    return columns
 
 
 def _global_id_series(table: AnnData) -> pd.Series | None:
@@ -610,23 +620,38 @@ class CosMxDatasetReader:
         )
         return df
 
-    def _finalize_transcripts(self, frame: Any, name: str, coord_map: dict[str, str]) -> dict[str, PointsModel]:
-        """Parse a placed transcripts frame into a PointsModel at the global origin."""
+    def _finalize_transcripts(
+        self, frame: Any, name: str, coord_map: dict[str, str], src: Path, header: list[str]
+    ) -> dict[str, PointsModel]:
+        """Parse a placed transcripts frame into a PointsModel at the global origin.
+
+        ``header`` holds the columns of the transcript file ``src``; none may be lost.
+        """
         ox, oy = self._ensure_origin()
-        return {
-            name: PointsModel.parse(
-                frame,
-                coordinates=coord_map,
-                feature_key=CosmxKeys.TARGET_OF_TRANSCRIPT,
-                transformations={"global": _translation_transform(ox, oy)},
-            )
-        }
+        renamed = {}
+        if "z" in frame.columns:  # the plane index, not µm: kept as a column, 2D points would drop "z"
+            whole = ((frame["z"] % 1) == 0).all()
+            if not (whole.compute() if isinstance(frame, dd.DataFrame) else whole):
+                raise ValueError(f"{src.name}: z is not a whole-number plane index in every row")
+            frame = frame.rename(columns={"z": "z_plane"}).astype({"z_plane": "int64"})
+            renamed = {"z": "z_plane"}
+        points = PointsModel.parse(
+            frame,
+            coordinates=coord_map,
+            feature_key=CosmxKeys.TARGET_OF_TRANSCRIPT,
+            transformations={"global": _translation_transform(ox, oy)},
+        )
+        _check_columns_kept(header, points, renamed=renamed, file=src.name)
+        if renamed:
+            points.attrs["cosmx_columns_renamed"] = {v: k for k, v in renamed.items()}  # persisted by _assemble_sdata
+        return {name: points}
 
     def _read_transcripts_parquet(self, src: Path) -> dict[str, PointsModel]:
         """Read large transcripts via Parquet cache + Dask."""
         pq_file = _parquet_cache_for_tx(src, self.dataset.dataset_id, n_workers=self.n_workers)
         logger.info("[transcripts] Reading from Parquet cache...")
         df = dd.read_parquet(pq_file, engine="pyarrow")
+        header = _transcript_header(list(df.columns), src)
 
         if self.fovs:
             df = df[df["fov"].isin(list(self.fovs))]
@@ -651,12 +676,13 @@ class CosMxDatasetReader:
                 ox, oy = self._ensure_origin()
                 df = df.assign(x=df["x_global_px"] - ox, y=df["y_global_px"] - oy)
 
-        return self._finalize_transcripts(df, name, coord_map)
+        return self._finalize_transcripts(df, name, coord_map, src, header)
 
     def _read_transcripts_csv(self, src: Path) -> dict[str, PointsModel]:
         """Read small transcripts directly from CSV."""
         logger.info("[transcripts] Reading %s into memory...", src.name)
         df = _read_transcripts_csv(src, self.dataset.dataset_id)
+        header = _transcript_header(list(pd.read_csv(src, nrows=0).columns), src)
         if self.fovs:
             df = df[df["fov"].isin(list(self.fovs))]
         if df.empty:
@@ -674,7 +700,7 @@ class CosMxDatasetReader:
         # alignment error in spatialdata when it independently converts the
         # feature column and the coordinate columns to separate Dask objects.
         ddf = dd.from_pandas(df, npartitions=max(1, len(df) // 2_000_000))
-        return self._finalize_transcripts(ddf, name, coord_map)
+        return self._finalize_transcripts(ddf, name, coord_map, src, header)
 
     def _transcript_naming(self, df) -> tuple[str, dict[str, str]]:
         """Determine element name and coordinate mapping for transcripts.
@@ -1653,10 +1679,14 @@ def _assemble_sdata(
         tables=tables,
         attrs=attrs,
     )
+    columns_renamed = {
+        nm: p.attrs.pop("cosmx_columns_renamed") for nm, p in points.items() if "cosmx_columns_renamed" in p.attrs
+    }
     sdata.attrs["cosmx"] = {
         **_pixel_size_um(dataset, tables, pixel_size_um),
         **(fov_size_info or {"fov_size_px": None, "fov_size_source": None}),
         **(orientation or {"orientation": None, "orientation_reason": None}),
+        **({"transcript_columns_renamed": columns_renamed} if columns_renamed else {}),
     }
     if sdata.attrs["cosmx"]["pixel_size_um"] is not None:
         _add_microns(sdata, sdata.attrs["cosmx"]["pixel_size_um"])

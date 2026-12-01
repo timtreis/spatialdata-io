@@ -11,7 +11,7 @@ from h5py import File
 from spatialdata._logging import logger
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
 
     from anndata import AnnData
     from ome_types.model import Pixels
@@ -237,3 +237,21 @@ def _fit_scale_factors(kwargs: Mapping[str, Any], shape_yx: Sequence[int]) -> di
         size /= f
         kept.append(f)
     return {**kwargs, "scale_factors": kept or None}
+
+
+def _check_columns_kept(columns: Iterable[str], points: Any, *, renamed: Mapping[str, str], file: str = "") -> None:
+    """Raise unless every column of a transcript file is in ``points``, under its own name or a listed ``renamed`` one.
+
+    ``PointsModel.parse`` drops some columns without an error (``z`` of 2D points).
+    """
+    columns = list(columns)
+    stored = set(points.columns)
+    # pandas names an unnamed (index) column "Unnamed: 0", pyarrow ""
+    lost = [
+        c for c in columns if not {renamed.get(c, c), *(["", "Unnamed: 0"] if c in ("", "Unnamed: 0") else [])} & stored
+    ]
+    if lost:
+        raise ValueError(
+            f"{file}: transcript columns {lost} are not in the stored points. Nothing is dropped silently: "
+            "keep them, or list them as renamed."
+        )

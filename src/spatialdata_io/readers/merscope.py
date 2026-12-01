@@ -28,7 +28,7 @@ from spatialdata.transformations import Affine, BaseTransformation, Identity
 from spatialdata_io._constants._constants import MerscopeKeys
 from spatialdata_io._docs import inject_docs
 from spatialdata_io.readers._utils._features import BLANK_NAME_RULES, feature_types_by_name, split_by_feature_type
-from spatialdata_io.readers._utils._utils import _set_observation_unit, _set_reader_metadata
+from spatialdata_io.readers._utils._utils import _check_columns_kept, _set_observation_unit, _set_reader_metadata
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -380,6 +380,12 @@ def _get_points(transcript_path: Path, transformations: dict[str, BaseTransforma
         # `sort=True` skips an eager `is_monotonic_increasing` check on the index that otherwise scans
         # the whole transcripts file during this nominally lazy read.
         sort=True,
+    )
+    _check_columns_kept(
+        list(transcript_df.columns),
+        transcripts,
+        renamed={MerscopeKeys.GLOBAL_X: "x", MerscopeKeys.GLOBAL_Y: "y", MerscopeKeys.GLOBAL_Z: "z"},
+        file=transcript_path.name,
     )
     return transcripts
 
