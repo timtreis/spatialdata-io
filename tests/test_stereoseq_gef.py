@@ -811,6 +811,24 @@ def test_exon_counts_and_header_are_kept(tmp_path: Path) -> None:
     assert (back.layers["exon"] != table.layers["exon"]).nnz == 0
 
 
+def test_a_wrapped_gene_exon_is_counted(tmp_path: Path) -> None:
+    square = np.array([[-2, -2], [2, -2], [2, 2], [-2, 2]])
+    path = write_cellbin(
+        tmp_path / "A.cellbin.gef",
+        cells=[{"x": 100, "y": 200}, {"x": 300, "y": 400}],
+        borders=[square, square],
+        cell_exp=[[(0, 60000), (1, 5), (2, 4)], [(0, 60000)]],
+        genes=["G1", "G2", "G3"],
+    )
+    with h5py.File(path, "a") as f:
+        f["cellBin"].create_dataset("cellExpExon", data=np.array([40000, 5, 4, 30000], dtype=np.uint16))
+        f["cellBin"].create_dataset("geneExon", data=np.array([70000 - 65536, 5, 9], dtype=np.uint32))
+    table = stereoseq_gef(cellbin_gef=path).tables["table"]
+    note = table.uns["spatialdata_io"]["gef_header"]["geneExon_note"]
+    assert "in 2 of 3 genes, in 1 of them because it wraps" in note
+    assert table.layers["exon"][:, 0].toarray().sum() == 70000 and table.var["geneExon"].tolist() == [4464, 5, 9]
+
+
 @pytest.mark.parametrize("name", ["cellBin/newThing", "extra/x"])
 def test_a_field_the_reader_does_not_know_is_refused(tmp_path: Path, name: str) -> None:
     path = _three_cells(tmp_path)

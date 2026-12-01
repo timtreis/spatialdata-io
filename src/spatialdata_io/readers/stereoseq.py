@@ -478,6 +478,20 @@ def _gef_header(f: h5py.File) -> dict[str, Any]:
     return {k: v for k, v in header.items() if v is not None}
 
 
+def _gene_exon_note(adata: ad.AnnData) -> str | None:
+    """How many genes' deposited ``geneExon`` is not the sum of their exon counts: SAW writes it wrapped at 2**16."""
+    if "exon" not in adata.layers or "geneExon" not in adata.var:
+        return None
+    total = np.asarray(adata.layers["exon"].sum(0)).ravel().astype(np.int64)
+    given = adata.var["geneExon"].to_numpy().astype(np.int64)
+    differ = total != given
+    wrapped = differ & (total % 2**16 == given)
+    return (
+        f"geneExon is kept as deposited; it differs from the exon counts' sum in {int(differ.sum())} of {len(given)} "
+        f"genes, in {int(wrapped.sum())} of them because it wraps at 65,536"
+    )
+
+
 def _check_gef_fields(f: h5py.File) -> None:
     """Raise when a cellbin GEF holds a dataset or a column that the reader neither keeps nor lists as not read."""
     unknown = [f"cellBin/{k}" for k in f["cellBin"] if k not in _GEF_READ and k not in _GEF_NOT_READ]
@@ -927,6 +941,8 @@ def stereoseq_gef(
             header = _gef_header(cell_f)
             if "cellTypeList" in cell_f["cellBin"]:
                 header["cellTypeList"] = [str(v) for v in np.char.decode(cell_f["cellBin/cellTypeList"][:], "utf-8")]
+            if note := _gene_exon_note(adata):
+                header["geneExon_note"] = note
             adata.uns["spatialdata_io"] = meta | {"n_cells_fallback_geometry": n_fallback, "gef_header": header}
             _set_observation_unit(adata, "cell", None)
             region = f"{dataset_id}_cell_boundaries"
