@@ -15,7 +15,7 @@ import scipy.sparse as sp
 from shapely.geometry import Point
 from spatialdata import SpatialData, sanitize_name
 from spatialdata._logging import logger
-from spatialdata.models import Image2DModel, ShapesModel, TableModel
+from spatialdata.models import Image2DModel, PointsModel, ShapesModel, TableModel
 from spatialdata.transformations import Identity, Scale
 
 from spatialdata_io.readers._utils._features import FEATURE_TYPES, GENE_EXPRESSION
@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 __all__ = ["geomx"]
 
 _SHAPES = "aois"
+_POINTS = "aoi_centres"
 _NEGATIVE = "Negative Control Probe"
 _UNANNOTATED = "Unannotated Probe"
 _PROTEIN = "Protein Expression"
@@ -90,8 +91,9 @@ def geomx(
         - ``obs``: every ``annotation`` column, values verbatim; names that are not valid SpatialData names are
           made valid by :func:`spatialdata.sanitize_name` (pairs in ``uns["spatialdata_io"]["renamed_columns"]``), and every DCC ``Header``, ``Scan_Attributes`` and
           ``NGS_Processing_Attributes`` field as ``dcc_<field>``.
-        - ``aois``: one circle per AOI at ``x``/``y``, radius ``sqrt(area / pi)`` with ``area``, else ``aoi_radius``,
-          else 1. AOIs without coordinates (e.g. no-template controls) are kept in ``<table>_no_coordinates``.
+        - ``aois``: one circle per AOI at ``x``/``y``, radius ``sqrt(area / pi)`` with ``area``, else ``aoi_radius``.
+          Without a stated size the AOIs are ``aoi_centres`` points (``x``, ``y``, ``aoi``) instead, and the tables keep
+          the centres in ``obsm["spatial"]``, since a table annotates shapes or labels, not points. AOIs without coordinates (e.g. no-template controls) are kept in ``<table>_no_coordinates``.
           Without any ``x``/``y`` there is no shapes element and ``uns["spatialdata_io"]["no_coordinates"]``
           is ``True``. The coordinate unit is ``uns["spatialdata_io"]["coordinate_unit"]``: ``coordinate_unit``,
           ``"px"`` with ``coordinates_in_image``, else ``"not stated"``. The AOIs are in coordinate
@@ -278,16 +280,26 @@ def geomx(
             radius = np.sqrt(obs[renamed_map.get(area, area)].to_numpy(dtype=float) / np.pi)
             meta["radius_source"] = f"derived:{area}"
         else:
-            radius = np.full(len(obs), aoi_radius if aoi_radius is not None else 1.0)
-            meta["radius_source"] = "stated" if aoi_radius is not None else "default"
+            # no stated size: the AOIs become points, never circles of an invented radius
+            radius = np.full(len(obs), aoi_radius if aoi_radius is not None else 0.0)
+            meta["radius_source"] = "stated" if aoi_radius is not None else None
         located = np.isfinite(xy).all(axis=1) & np.isfinite(radius)
+    as_points = area is None and aoi_radius is None
+    points = {}
     if located.any():
         transform = Scale([um_per_px, um_per_px], axes=("x", "y")) if coordinates_in_image and um_per_px else Identity()
+    if located.any() and as_points:
+        df = pd.DataFrame({"x": xy[located, 0], "y": xy[located, 1], "aoi": obs.index[located].astype(str)})
+        points[_POINTS] = PointsModel.parse(df, transformations={cs: transform})
+        meta["aoi_shape"] = "points: no size stated"
+    if located.any() and not as_points:
         circles = gpd.GeoDataFrame(
             {"geometry": [Point(px, py) for px, py in xy[located]], "radius": radius[located]},
             index=np.arange(located.sum()),
         )
         shapes[_SHAPES] = ShapesModel.parse(circles, transformations={cs: transform})
+        meta["aoi_shape"] = "circles"
+    if located.any():
         meta["coordinate_system"] = cs
         if n := int((~located).sum()):  # e.g. no-template controls without an annotation row
             logger.warning(f"{n} AOI(s) have no coordinates; stored in '<table>_no_coordinates'.")
@@ -309,17 +321,21 @@ def geomx(
         table.var = _writable(cast(pd.DataFrame, table.var), [])
         table.uns["spatialdata_io"] = dict(meta)
         _set_observation_unit(table, "region", None)
-        if not shapes:
+        if not shapes and not points:
             tables[key] = TableModel.parse(table)
             continue
         here = located[pos.loc[table.obs_names].to_numpy()]
         if not here.all():
             tables[f"{key}_no_coordinates"] = TableModel.parse(table[~here].copy())
             table = table[here].copy()
+        if points:  # a table annotates shapes or labels, not points: the centres go to obsm, joined by AOI name
+            table.obsm["spatial"] = xy[pos.loc[table.obs_names].to_numpy()]
+            tables[key] = TableModel.parse(table)
+            continue
         table.obs["region"] = pd.Categorical([_SHAPES] * table.n_obs)
         table.obs["instance_id"] = np.arange(table.n_obs)
         tables[key] = TableModel.parse(table, region=_SHAPES, region_key="region", instance_key="instance_id")
-    sdata = SpatialData(shapes=shapes, images=images, tables=tables)
+    sdata = SpatialData(shapes=shapes, points=points, images=images, tables=tables)
     return _set_reader_metadata(sdata, "geomx")
 
 

@@ -429,7 +429,7 @@ def test_ome_tiff_scales_aois_in_image_frame(tmp_path: Path) -> None:
     )
     im = sdata.images["slide_image"]
     assert list(im.coords["c"].values) == ["DNA", "PanCK"] and im.shape == (2, 32, 48)
-    for el in (im, sdata.shapes["aois"]):
+    for el in (im, sdata.points["aoi_centres"]):  # no size stated: the AOIs are points
         assert get_transformation(el, "global").scale.tolist() == pytest.approx([0.4, 0.4])
     assert sdata["table"].uns["spatialdata_io"]["um_per_px"] == pytest.approx(0.4)
 
@@ -551,3 +551,19 @@ def test_aois_where_cuts_a_layer_with_other_aois(tmp_path: Path) -> None:
 def test_the_coordinate_unit_is_stated_or_not_stated(tmp_path: Path, kwargs: dict, unit: str) -> None:
     t = _slide(tmp_path, None, **kwargs)["table"]
     assert t.uns["spatialdata_io"]["coordinate_unit"] == unit
+
+
+def test_aois_without_a_stated_size_are_points(tmp_path: Path) -> None:
+    f = _two_slides(tmp_path)
+    sdata = geomx(counts=f["counts"], annotation=f["annotation"], aoi_id="{Scan name} | {ROI:03d}", x="X", y="Y")
+    assert "aois" not in sdata.shapes  # no invented radius
+    pts = sdata.points["aoi_centres"].compute()
+    assert pts["aoi"].tolist() == ["S1 | 001", "S1 | 002", "S2 | 001"]
+    np.testing.assert_array_equal(pts[["x", "y"]].to_numpy(), [[10, 20], [30, 40], [50, 60]])
+    t = sdata["table"]
+    np.testing.assert_array_equal(t.obsm["spatial"], [[10, 20], [30, 40], [50, 60]])
+    assert t.uns.get("spatialdata_attrs", {}).get("region") is None  # a table annotates shapes or labels
+    assert t.uns["spatialdata_io"]["aoi_shape"] == "points: no size stated"
+    assert list(sdata["table_no_coordinates"].obs_names) == ["S2 | 002"]
+    sdata.write(tmp_path / "p.zarr")
+    assert len(read_zarr(tmp_path / "p.zarr").points["aoi_centres"]) == 3
