@@ -439,3 +439,106 @@ def test_input_errors(tmp_path: Path) -> None:
         geomx()
     with pytest.raises(ValueError, match="needs `pkc`"):
         geomx(tmp_path)
+
+
+# one record per slide: `aois_where` keeps the AOIs whose annotation row has the slide
+
+
+def _two_slides(tmp_path: Path) -> dict[str, Path]:
+    """A matrix with AOIs of slides S1 and S2, a layer, an annotation with coordinates and one row without an AOI each."""
+    rows = [("S1", 1, 10.0, 20.0), ("S1", 2, 30.0, 40.0), ("S2", 1, 50.0, 60.0), ("S2", 2, None, None)]
+    lines = ["Scan name\tROI\tX\tY\tArea"]
+    lines += [f"{s}\t{r}\t{'' if x is None else x}\t{'' if y is None else y}\t100" for s, r, x, y in rows]
+    lines += ["S1\t9\t1\t1\t100", "S2\t9\t1\t1\t100"]  # no AOI in the matrix
+    (tmp_path / "ann.tsv").write_text("\n".join(lines) + "\n")
+    aois = [f"{s} | {r:03d}" for s, r, _, _ in rows]
+    for name, scale in (("counts.tsv", 1), ("q3.tsv", 0.5)):
+        body = ["TargetName\t" + "\t".join(aois)]
+        body += [f"{g}\t" + "\t".join(str(scale * (10 * i + j)) for j in range(4)) for i, g in enumerate(("A", "B"))]
+        (tmp_path / name).write_text("\n".join(body) + "\n")
+    return {"counts": tmp_path / "counts.tsv", "layer": tmp_path / "q3.tsv", "annotation": tmp_path / "ann.tsv"}
+
+
+def _slide(tmp_path: Path, where: dict | None = None, **kwargs):
+    f = _two_slides(tmp_path)
+    return geomx(
+        counts=f["counts"],
+        layers={"q3": f["layer"]},
+        annotation=f["annotation"],
+        aoi_id="{Scan name} | {ROI:03d}",
+        x="X",
+        y="Y",
+        area="Area",
+        aois_where=where,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(("slide", "aois", "located"), [("S1", ["S1 | 001", "S1 | 002"], 2), ("S2", ["S2 | 001"], 1)])
+def test_aois_where_keeps_one_slide_in_every_element(tmp_path: Path, slide: str, aois: list[str], located: int) -> None:
+    sdata = _slide(tmp_path, {"Scan name": slide})
+    t = sdata["table"]
+    every = ["S1 | 001", "S1 | 002", "S2 | 001", "S2 | 002"]
+    assert list(t.obs_names) == aois
+    np.testing.assert_array_equal(t.X.toarray(), [[j, 10 + j] for j in map(every.index, aois)])
+    np.testing.assert_array_equal(t.layers["q3"], 0.5 * t.X.toarray())
+    assert set(t.obs["Scan_name"]) == {slide}
+    assert len(sdata.shapes["aois"]) == located
+    np.testing.assert_array_equal(sdata.shapes["aois"].geometry.x, [10.0, 30.0] if slide == "S1" else [50.0])
+    no_xy = sdata.tables.get("table_no_coordinates")
+    assert (no_xy is None) == (slide == "S1") and (no_xy is None or list(no_xy.obs_names) == ["S2 | 002"])
+    unmatched = sdata["table_annotation_unmatched"].obs
+    assert list(unmatched["Scan_name"]) == [slide]  # the other slide's rows aren't this record's
+    uns = t.uns["spatialdata_io"]["aois_where"]
+    assert uns == {"where": {"Scan name": slide}, "n_aois_kept": 2, "n_aois_left_out": 2}  # S2 | 002: no x/y
+    sdata.write(tmp_path / "s.zarr")
+    assert read_zarr(tmp_path / "s.zarr")["table"].uns["spatialdata_io"]["aois_where"]["n_aois_kept"] == 2
+
+
+@pytest.mark.parametrize("roi", [2, "2"], ids=["int", "text"])  # the column is read as numbers
+def test_aois_where_compares_as_text(tmp_path: Path, roi: int | str) -> None:
+    sdata = _slide(tmp_path, {"ROI": roi})
+    assert list(sdata["table"].obs_names) == ["S1 | 002"]
+    assert list(sdata["table_no_coordinates"].obs_names) == ["S2 | 002"]
+
+
+def test_aois_where_cuts_the_probe_table_alike(tmp_path: Path) -> None:
+    dcc, pkc = _ngs_kit(tmp_path)
+    ws = tmp_path / "ann.tsv"
+    ws.write_text("Sample_ID\tslide\nDSP-1001250002642-A02\tS1\nDSP-1001250002642-A03\tS2\n")
+    sdata = geomx(dcc, pkc, ws, aois_where={"slide": "S2"})
+    assert list(sdata["table"].obs_names) == list(sdata["table_probe"].obs_names) == ["DSP-1001250002642-A03"]
+    np.testing.assert_array_equal(sdata["table_probe"].X.sum(axis=1).A1, [3])
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"where": {"Scan name": "S3"}}, "no AOI"),
+        ({"where": {"Slide": "S1"}}, "not an annotation column"),
+        ({"where": {}}, "at least one"),
+    ],
+)
+def test_aois_where_refusals(tmp_path: Path, kwargs: dict, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        _slide(tmp_path, kwargs["where"])
+
+
+def test_aois_where_needs_an_annotation(tmp_path: Path) -> None:
+    f = _two_slides(tmp_path)
+    with pytest.raises(ValueError, match="needs `annotation`"):
+        geomx(counts=f["counts"], aois_where={"Scan name": "S1"})
+
+
+def test_aois_where_cuts_a_layer_with_other_aois(tmp_path: Path) -> None:
+    f = _two_slides(tmp_path)
+    lines = f["layer"].read_text().splitlines()
+    f["layer"].write_text("\n".join(line.rsplit("\t", 1)[0] for line in lines) + "\n")  # without S2 | 002
+    sdata = geomx(
+        counts=f["counts"],
+        layers={"q3": f["layer"]},
+        annotation=f["annotation"],
+        aoi_id="{Scan name} | {ROI:03d}",
+        aois_where={"Scan name": "S1"},
+    )
+    assert list(sdata["table_q3"].obs_names) == ["S1 | 001", "S1 | 002"]

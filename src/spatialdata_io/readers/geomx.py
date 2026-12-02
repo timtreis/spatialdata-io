@@ -60,6 +60,7 @@ def geomx(
     aoi_radius: float | None = None,
     coordinates_in_image: bool = False,
     segment_map: Mapping[str, str] | None = None,
+    aois_where: Mapping[str, Any] | None = None,
 ) -> SpatialData:
     """Read a *GeoMx DSP* (NanoString/Bruker) experiment: one table row per AOI (area of illumination).
 
@@ -136,6 +137,10 @@ def geomx(
         names in the DSP form ``<scan> | <ROI> | <segment>`` whose segment the annotation names differently. The map
         is applied to the AOI names only to join the annotation; the AOIs keep their deposited names, their deposited
         segment is in ``obs["segment_deposited"]`` and the map in ``uns["spatialdata_io"]["segment_map"]``.
+    aois_where
+        Keep only the AOIs whose annotation row has these values, e.g. ``{"Scan name": "slide 2"}`` for one record
+        per slide. Values are compared as text. Every table, the shapes and the unmatched annotation rows are cut
+        alike; the condition and the counts are in ``uns["spatialdata_io"]["aois_where"]``.
 
     Returns
     -------
@@ -215,6 +220,10 @@ def geomx(
     renamed: list[list[str]] = []
     if segment_map is not None and annotation is None:
         raise ValueError("`segment_map` needs `annotation`.")
+    if aois_where is not None and annotation is None:
+        raise ValueError("`aois_where` needs `annotation`.")
+    if aois_where is not None and not aois_where:
+        raise ValueError("`aois_where` needs at least one column.")
     if annotation is not None:
         ann = _read_annotation(Path(annotation), annotation_sheet, meta)
         keys = None
@@ -222,8 +231,23 @@ def geomx(
             keys, segments = _map_segments(obs.index, segment_map)
             obs = obs.assign(segment_deposited=np.asarray(segments, dtype=object))
             meta["segment_map"] = {"map": dict(segment_map), "n_aois": int((keys != obs.index).sum())}
+        if aois_where is not None and (missing := sorted(set(aois_where) - set(ann.columns))):
+            raise ValueError(f"`aois_where`: {missing} is not an annotation column.")
         obs, unmatched, join = _join_annotation(obs, ann, aoi_id, keys)
         meta["annotation_join"] = join
+        if aois_where is not None:
+            keep = _where(obs, aois_where)
+            if not keep.any():
+                raise ValueError(f"`aois_where` {dict(aois_where)} matches no AOI.")
+            meta["aois_where"] = {
+                "where": {k: str(v) for k, v in aois_where.items()},
+                "n_aois_kept": int(keep.sum()),
+                "n_aois_left_out": int((~keep).sum()),
+            }
+            obs, unmatched = obs[keep], unmatched[_where(unmatched, aois_where)]
+            target = target[obs.index].copy()
+            probe = None if probe is None else probe[obs.index].copy()
+            tables = {k: t[t.obs_names.isin(obs.index)].copy() for k, t in tables.items()}
         if len(unmatched):
             tables["table_annotation_unmatched"] = ad.AnnData(
                 np.zeros((len(unmatched), 0)), obs=_writable(unmatched, renamed)
@@ -292,6 +316,14 @@ def geomx(
         tables[key] = TableModel.parse(table, region=_SHAPES, region_key="region", instance_key="instance_id")
     sdata = SpatialData(shapes=shapes, images=images, tables=tables)
     return _set_reader_metadata(sdata, "geomx")
+
+
+def _where(df: pd.DataFrame, where: Mapping[str, Any]) -> np.ndarray:
+    """Rows of ``df`` whose columns equal the values of ``where``, compared as text."""
+    keep = np.ones(len(df), dtype=bool)
+    for column, value in where.items():
+        keep &= (df[column].astype(str) == str(value)).to_numpy()
+    return keep
 
 
 def _open_text(path: Path) -> list[str]:
