@@ -542,3 +542,12 @@ def test_aois_where_cuts_a_layer_with_other_aois(tmp_path: Path) -> None:
         aois_where={"Scan name": "S1"},
     )
     assert list(sdata["table_q3"].obs_names) == ["S1 | 001", "S1 | 002"]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "unit"),
+    [({}, "not stated"), ({"coordinate_unit": "µm"}, "µm"), ({"coordinates_in_image": True}, "px")],
+)
+def test_the_coordinate_unit_is_stated_or_not_stated(tmp_path: Path, kwargs: dict, unit: str) -> None:
+    t = _slide(tmp_path, None, **kwargs)["table"]
+    assert t.uns["spatialdata_io"]["coordinate_unit"] == unit

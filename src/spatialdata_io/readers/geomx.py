@@ -61,6 +61,7 @@ def geomx(
     coordinates_in_image: bool = False,
     segment_map: Mapping[str, str] | None = None,
     aois_where: Mapping[str, Any] | None = None,
+    coordinate_unit: str | None = None,
 ) -> SpatialData:
     """Read a *GeoMx DSP* (NanoString/Bruker) experiment: one table row per AOI (area of illumination).
 
@@ -92,7 +93,8 @@ def geomx(
         - ``aois``: one circle per AOI at ``x``/``y``, radius ``sqrt(area / pi)`` with ``area``, else ``aoi_radius``,
           else 1. AOIs without coordinates (e.g. no-template controls) are kept in ``<table>_no_coordinates``.
           Without any ``x``/``y`` there is no shapes element and ``uns["spatialdata_io"]["no_coordinates"]``
-          is ``True``. The coordinates are in pixels (``uns["spatialdata_io"]["coordinate_unit"]``), in coordinate
+          is ``True``. The coordinate unit is ``uns["spatialdata_io"]["coordinate_unit"]``: ``coordinate_unit``,
+          ``"px"`` with ``coordinates_in_image``, else ``"not stated"``. The AOIs are in coordinate
           system ``"global"`` when ``coordinates_in_image``, else in their own system ``"aoi_coordinates"``.
         - ``slide_image``: the ``image`` OME-TIFF, channels named from its OME-XML, in ``"global"``; scaled to µm
           when the OME-XML gives a physical pixel size (then the AOIs too, if ``coordinates_in_image``).
@@ -137,6 +139,8 @@ def geomx(
         names in the DSP form ``<scan> | <ROI> | <segment>`` whose segment the annotation names differently. The map
         is applied to the AOI names only to join the annotation; the AOIs keep their deposited names, their deposited
         segment is in ``obs["segment_deposited"]`` and the map in ``uns["spatialdata_io"]["segment_map"]``.
+    coordinate_unit
+        The unit of ``x``/``y`` (and ``area``) as the deposit states it, e.g. ``"µm"``.
     aois_where
         Keep only the AOIs whose annotation row has these values, e.g. ``{"Scan name": "slide 2"}`` for one record
         per slide. Values are compared as text. Every table, the shapes and the unmatched annotation rows are cut
@@ -258,7 +262,8 @@ def geomx(
 
     shapes = {}
     images = {}
-    meta["coordinate_unit"] = "px"
+    # the unit is the deposit's statement: pixels of `image` when they are its frame, else as stated, else unknown
+    meta["coordinate_unit"] = coordinate_unit or ("px" if coordinates_in_image else "not stated")
     cs = "global" if coordinates_in_image else "aoi_coordinates"
     um_per_px = None
     if image is not None:
