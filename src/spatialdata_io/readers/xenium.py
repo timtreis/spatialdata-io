@@ -468,8 +468,11 @@ def xenium(
 
     table = None
     circles = None
+    centroids = None  # cells without a size: points (see _get_tables_and_circles)
     if cells_table:
         table, circles = _get_tables_and_circles(path, specs, cells_zarr_ctx)
+        if not isinstance(circles, GeoDataFrame):
+            centroids, circles = circles, None
         # Map the table to the cell_labels element when a label_index mapping exists, so the instance
         # key resolves against the raster labels instead of the circles. If any table cell lacks a
         # boundary (so has no label), warn and leave the table on circles rather than crash.
@@ -478,7 +481,7 @@ def xenium(
             label_index = _cell_id_to_label_index(cell_im)
         elif cells_labels and cells_zarr_ctx is None:
             label_index = _hex_cell_id_to_label_index(table.obs[str(XeniumKeys.CELL_ID)])
-        if label_index is not None:
+        if label_index is not None and centroids is None:
             table_ids = table.obs[str(XeniumKeys.CELL_ID)].to_numpy()
             if pd.Index(table_ids).isin(label_index.index).all():
                 table.obs["cell_labels"] = label_index.loc[table_ids].to_numpy()
@@ -565,6 +568,8 @@ def xenium(
     shapes = polygons
     if circles is not None and cells_as_circles:
         shapes["cell_circles"] = circles
+    if centroids is not None:
+        points["cell_centroids"] = centroids
 
     sdata = SpatialData(images=images, labels=labels, points=points, tables=tables, shapes=shapes)
 
@@ -1241,6 +1246,15 @@ def _get_tables_and_circles(
     # avoids anndata's ImplicitModificationWarning
     metadata.index = adata.obs_names
     adata.obs = metadata
+    transform = Scale([1.0 / specs["pixel_size"], 1.0 / specs["pixel_size"]], axes=("x", "y"))
+    if XeniumKeys.CELL_AREA not in adata.obs or adata.obs[XeniumKeys.CELL_AREA].isna().all():
+        # no size stated (cells derived from the transcripts): points, never circles of an invented radius; the
+        # table annotates no element and keeps the centroids in obsm["spatial"]
+        table = TableModel.parse(adata)
+        table.uns.setdefault("spatialdata_io", {})["cell_shape"] = "points: no size stated"
+        ids = adata.obs[XeniumKeys.CELL_ID].astype(str).to_numpy()
+        df = pd.DataFrame({"x": circ[:, 0], "y": circ[:, 1], "cell_id": ids})
+        return table, PointsModel.parse(df, transformations={"global": transform})
     adata.obs["region"] = pd.Series(specs["region"], index=adata.obs_names, dtype="category")
     table = TableModel.parse(
         adata,
@@ -1248,7 +1262,6 @@ def _get_tables_and_circles(
         region_key="region",
         instance_key=str(XeniumKeys.CELL_ID),
     )
-    transform = Scale([1.0 / specs["pixel_size"], 1.0 / specs["pixel_size"]], axes=("x", "y"))
     radii = np.sqrt(adata.obs[XeniumKeys.CELL_AREA].to_numpy() / np.pi)
     circles = ShapesModel.parse(
         circ,
