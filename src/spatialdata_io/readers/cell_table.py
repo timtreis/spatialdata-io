@@ -606,6 +606,8 @@ def cell_table(
     keep_noninteger: bool = False,
     feature_types: Mapping[str, str] | None = None,
     feature_units: Mapping[str, str] | None = None,
+    pixel_size_source: str | None = None,
+    spacing_um: tuple[float, float] | None = None,
 ) -> SpatialData:
     """Read a cell x gene counts table with per-cell centroids.
 
@@ -632,6 +634,13 @@ def cell_table(
         transformation (``Identity`` for ``"um"``).
     pixel_size
         Micrometres per pixel. Required for ``unit="px"``.
+    pixel_size_source
+        Where ``pixel_size`` comes from (e.g. derived, not stated by the deposit); recorded in
+        ``uns["spatialdata_io"]["coordinates"]``.
+    spacing_um
+        ``(low, high)``: raise unless each region's median nearest-neighbour centroid distance, in µm, lies in
+        this window. Checks a derived ``pixel_size`` against a known spacing (Slide-seq beads, ~10 µm). The
+        measured value is recorded under ``coordinates["spacing_check"]``.
     x, y
         Names of the centroid columns.
     cell_id
@@ -776,4 +785,24 @@ def cell_table(
         feature_types=feature_types,
         feature_units=feature_units,
     )
+    meta = sdata.tables["table"].uns["spatialdata_io"]["coordinates"]
+    if pixel_size_source is not None:
+        meta["pixel_size_source"] = pixel_size_source
+    if spacing_um is not None:
+        meta["spacing_check"] = _spacing_check(sdata, _transformation(unit, pixel_size)[1], spacing_um)
     return sdata
+
+
+def _spacing_check(sdata: SpatialData, um_per_unit: float, window: tuple[float, float]) -> dict[str, Any]:
+    """Each region's median nearest-neighbour centroid distance in µm; raises if one is outside ``window``."""
+    from scipy.spatial import cKDTree
+
+    lo, hi = window
+    out = {}
+    for name, shapes in sdata.shapes.items():
+        xy = np.c_[shapes.geometry.x, shapes.geometry.y]
+        median = float(np.median(cKDTree(xy).query(xy, k=2)[0][:, 1]) * um_per_unit)
+        if not lo <= median <= hi:
+            raise ValueError(f"{name}: median nearest-neighbour distance {median:.2f} µm is outside {lo} to {hi} µm.")
+        out[name] = {"median_nn_um": median, "window_um": [lo, hi]}
+    return out
