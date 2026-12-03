@@ -49,7 +49,7 @@ def visium(
     controls: Literal["keep", "drop"] = "keep",
     barcode_rule: Mapping[str, str] | None = None,
     min_barcode_match: float = 1.0,
-    array_col_mirrored: bool = False,
+    array_reference: str | Path | None = None,
     imread_kwargs: Mapping[str, Any] = MappingProxyType({}),
     image_models_kwargs: Mapping[str, Any] = MappingProxyType({}),
     **kwargs: Any,
@@ -121,10 +121,12 @@ def visium(
         Share of the counts barcodes (after ``barcode_rule``) that must be in ``tissue_positions``, else this raises.
         The default 1.0 raises on any miss. Below 1.0, every counts barcode is still kept: an unmatched one has no
         position (NaN) and is listed in ``uns["visium_barcodes"]["unmatched"]``.
-    array_col_mirrored
-        The deposit numbers ``array_col`` the other way (zenodo 10404412): ``array_col = 127 - array_col`` is used, the
-        deposited column kept in ``obs["array_col_deposited"]`` and the rule in ``uns["spatialdata_io"]``. Raises if a
-        deposited column is outside 0 to 127, or the spots don't fit the corrected array (see :func:`_lattice_fits`).
+    array_reference
+        CSV of ``barcode,array_row,array_col`` for the slide's barcode set. A barcode's array position is fixed by
+        the slide design, so ``array_row``/``array_col`` are taken from it (deposits can number them mirrored,
+        zenodo 10404412); the deposited values are kept in ``obs["array_row_deposited"]``/``["array_col_deposited"]``
+        and the count of differing spots in ``uns["spatialdata_io"]["array_reference"]``. Raises if a barcode is
+        not in the reference, or the spots don't fit the reference array (see :func:`_lattice_fits`).
     imread_kwargs
         Keyword arguments passed to :func:`dask_image.imread.imread`.
     image_models_kwargs
@@ -258,14 +260,20 @@ def visium(
         logger.warning(f"No scale factors file in {path}: the hires/lowres images are skipped.")
     # the circles are the physical spots, placed by the array (spots 100 µm apart), never by spot_diameter_fullres
     placed = ~np.isnan(spot_coords.astype(float)).any(axis=1)  # unmatched barcodes (min_barcode_match < 1) have none
-    if array_col_mirrored:
-        deposited = adata.obs["array_col"].to_numpy()
-        if np.any((deposited < 0) | (deposited > _V1_LAST_COL)):
-            raise ValueError(f"array_col_mirrored: deposited array_col must be 0 to {_V1_LAST_COL}.")
-        adata.obs["array_col_deposited"] = deposited
-        adata.obs["array_col"] = _V1_LAST_COL - deposited
+    reference = None
+    if array_reference is not None:
+        ref = pd.read_csv(path / array_reference, index_col="barcode")
+        key = adata.obs_names.str.replace(r"-\d+$", "", regex=True)
+        if missing := sorted(set(key) - set(ref.index)):
+            raise ValueError(f"{len(missing)} barcodes are not in {array_reference}, e.g. {missing[:3]}")
+        differ = 0
+        for c in ("array_row", "array_col"):
+            adata.obs[f"{c}_deposited"] = adata.obs[c].to_numpy()
+            adata.obs[c] = ref.loc[key, c].to_numpy()
+            differ |= adata.obs[c].to_numpy() != adata.obs[f"{c}_deposited"].to_numpy()
+        reference = {"file": Path(array_reference).name, "n_spots_differing": int(np.sum(differ))}
     px_per_um = _px_per_um(adata.obs[["array_col", "array_row"]].to_numpy(float)[placed], spot_coords[placed])
-    if array_col_mirrored:
+    if reference is not None:
         _lattice_fits(adata.obs[["array_col", "array_row"]].to_numpy(float)[placed], spot_coords[placed])
 
     transform_original = Identity()
@@ -300,8 +308,8 @@ def visium(
     for key, t in tables.items():
         t.uns["visium_barcodes"] = barcodes
         _set_observation_unit(t, None, 55)
-        if array_col_mirrored:
-            t.uns["spatialdata_io"]["array_col_mirrored"] = {"rule": "array_col = 127 - array_col_deposited"}
+        if reference is not None:
+            t.uns["spatialdata_io"]["array_reference"] = reference
         tables[key] = TableModel.parse(t, region=dataset_id, region_key="region", instance_key="spot_id")
         if var_names_make_unique:
             tables[key].var_names_make_unique()
@@ -479,23 +487,21 @@ _ARRAY_COL_UM = 50.0
 _SPOT_DIAMETER_UM = 55.0
 
 
-_V1_LAST_COL = 127  # Visium v1/v2 array_col runs 0 to 127 (10x Space Ranger outputs docs, "Tissue positions")
 _MAX_OFF_LATTICE_COLS = 0.25  # a spot further than a quarter column step (12.5 µm) from its array position: not a fit
 
 
 def _lattice_fits(array_col_row: np.ndarray, spot_xy: np.ndarray) -> None:
     """Raise unless every spot lies within a quarter column step of the affine fit of its array position.
 
-    The fit is affine in ``(array_col, array_row)``, so it fits a mirrored column as well as the right one: the
-    direction of ``array_col`` is checked by the parity rule in :func:`_px_per_um`, this checks that the array is
-    regular and the positions belong to it.
+    The fit is affine in ``(array_col, array_row)``: a whole-array mirror fits as well as the right numbering, so
+    this checks that each spot's pixel position belongs to its array position, not the numbering's direction.
     """
     design = np.column_stack([array_col_row, np.ones(len(array_col_row))])
     coef, *_ = np.linalg.lstsq(design, spot_xy, rcond=None)
     off = np.linalg.norm(design @ coef - spot_xy, axis=1).max() / np.linalg.norm(coef[0])
     if off > _MAX_OFF_LATTICE_COLS:
         raise ValueError(
-            f"The spots don't fit the corrected array: one lies {off:.2f} column steps from its array position "
+            f"The spots don't fit the reference array: one lies {off:.2f} column steps from its array position "
             f"(at most {_MAX_OFF_LATTICE_COLS})."
         )
 

@@ -1,4 +1,4 @@
-"""visium(array_col_mirrored=True): a deposit whose array_col runs the other way (zenodo:10404412)."""
+"""visium(array_reference=...): array positions from the barcode, for deposits that number them mirrored."""
 
 from __future__ import annotations
 
@@ -18,18 +18,22 @@ def _lattice() -> tuple[np.ndarray, np.ndarray]:
     return (cols + rows % 2).ravel(), rows.ravel()  # 10x: a column has its row's parity
 
 
-def _deposit(root: Path, *, mirrored: bool, jitter: float = 0.0) -> tuple[Path, np.ndarray]:
+def _deposit(
+    root: Path, *, flip_col: bool = False, flip_row: bool = False, jitter: float = 0.0
+) -> tuple[Path, np.ndarray, np.ndarray]:
     (root / "spatial").mkdir(parents=True)
     col, row = _lattice()
     x, y = 1000 + col * PX_PER_COL, 500 + row * 1.74 * PX_PER_COL
     x = x + jitter * np.random.default_rng(0).standard_normal(len(x))
-    dep = 127 - col if mirrored else col
-    bc = [f"S{i:03d}-1" for i in range(len(col))]
-    (root / "counts.csv").write_text(",G1\n" + "".join(f"{b},{i}\n" for i, b in enumerate(bc)))
-    rows = [f"{b},1,{r},{c},{yy},{xx}" for b, r, c, xx, yy in zip(bc, row, dep, x, y, strict=True)]
-    (root / "spatial" / "tissue_positions_list.csv").write_text("\n".join(rows) + "\n")
+    dep_col, dep_row = (127 - col if flip_col else col), (77 - row if flip_row else row)
+    bc = [f"S{i:03d}" for i in range(len(col))]
+    (root / "counts.csv").write_text(",G1\n" + "".join(f"{b}-1,{i}\n" for i, b in enumerate(bc)))
+    pos = [f"{b}-1,1,{r},{c},{yy},{xx}" for b, r, c, xx, yy in zip(bc, dep_row, dep_col, x, y, strict=True)]
+    (root / "spatial" / "tissue_positions_list.csv").write_text("\n".join(pos) + "\n")
     (root / "spatial" / "scalefactors_json.json").write_text(json.dumps({"spot_diameter_fullres": 25.0}))
-    return root, col
+    ref = ["barcode,array_row,array_col"] + [f"{b},{r},{c}" for b, r, c in zip(bc, row, col, strict=True)]
+    (root / "ref.csv").write_text("\n".join(ref) + "\n")
+    return root, col, row
 
 
 def _read(root: Path, **kwargs):
@@ -37,41 +41,45 @@ def _read(root: Path, **kwargs):
 
 
 def test_a_mirrored_deposit_is_refused_as_it_is(tmp_path: Path) -> None:
-    root, _ = _deposit(tmp_path, mirrored=True)
+    root, *_ = _deposit(tmp_path, flip_col=True)
     with pytest.raises(ValueError, match="not on a Visium v1/v2 array"):
         _read(root)
 
 
-def test_the_mirror_restores_the_array_and_keeps_the_deposited_column(tmp_path: Path) -> None:
-    root, col = _deposit(tmp_path, mirrored=True)
-    sdata = _read(root, array_col_mirrored=True)
+@pytest.mark.parametrize(
+    ("flip_col", "flip_row"), [(True, False), (False, True), (True, True)], ids=["col", "row", "both"]
+)
+def test_the_reference_restores_the_array_and_keeps_the_deposited_values(
+    tmp_path: Path, flip_col: bool, flip_row: bool
+) -> None:
+    root, col, row = _deposit(tmp_path, flip_col=flip_col, flip_row=flip_row)
+    sdata = _read(root, array_reference="ref.csv")
     t = sdata["table"]
-    assert t.obs["array_col"].tolist() == col.tolist()
-    assert t.obs["array_col_deposited"].tolist() == (127 - col).tolist()
-    assert t.uns["spatialdata_io"]["array_col_mirrored"] == {"rule": "array_col = 127 - array_col_deposited"}
-    # the spots are 55 µm wide at 0.4 px per µm, from the corrected array
+    assert t.obs["array_col"].tolist() == col.tolist() and t.obs["array_row"].tolist() == row.tolist()
+    assert t.obs["array_col_deposited"].tolist() == (127 - col if flip_col else col).tolist()
+    assert t.obs["array_row_deposited"].tolist() == (77 - row if flip_row else row).tolist()
+    assert t.uns["spatialdata_io"]["array_reference"] == {"file": "ref.csv", "n_spots_differing": len(col)}
     assert sdata.shapes["S1"]["radius"].iloc[0] == pytest.approx(55 / 2 * PX_PER_COL / 50)
     sdata.write(tmp_path / "s.zarr")
 
 
-def test_the_mirror_on_a_deposit_that_isnt_mirrored_is_refused(tmp_path: Path) -> None:
-    root, _ = _deposit(tmp_path, mirrored=False)
-    with pytest.raises(ValueError, match="not on a Visium v1/v2 array"):
-        _read(root, array_col_mirrored=True)
+def test_a_normal_deposit_differs_nowhere(tmp_path: Path) -> None:
+    root, *_ = _deposit(tmp_path)
+    assert (
+        _read(root, array_reference="ref.csv")["table"].uns["spatialdata_io"]["array_reference"]["n_spots_differing"]
+        == 0
+    )
 
 
-def test_a_corrected_lattice_that_doesnt_fit_the_pixels_is_refused(tmp_path: Path) -> None:
-    root, _ = _deposit(tmp_path, mirrored=True, jitter=0.4 * PX_PER_COL)  # spots off the lattice by ~0.4 columns
-    with pytest.raises(ValueError, match="don't fit the corrected array"):
-        _read(root, array_col_mirrored=True)
+def test_a_barcode_missing_from_the_reference_is_refused(tmp_path: Path) -> None:
+    root, *_ = _deposit(tmp_path, flip_col=True)
+    f = root / "ref.csv"
+    f.write_text("\n".join(f.read_text().splitlines()[:-1]) + "\n")
+    with pytest.raises(ValueError, match="1 barcodes are not in ref.csv"):
+        _read(root, array_reference="ref.csv")
 
 
-def test_a_column_outside_the_array_is_refused(tmp_path: Path) -> None:
-    root, _ = _deposit(tmp_path, mirrored=True)
-    f = root / "spatial" / "tissue_positions_list.csv"
-    lines = f.read_text().splitlines()
-    parts = lines[0].split(",")
-    parts[3] = "130"
-    f.write_text("\n".join([",".join(parts), *lines[1:]]) + "\n")
-    with pytest.raises(ValueError, match="0 to 127"):
-        _read(root, array_col_mirrored=True)
+def test_positions_that_dont_fit_the_reference_are_refused(tmp_path: Path) -> None:
+    root, *_ = _deposit(tmp_path, flip_col=True, jitter=0.4 * PX_PER_COL)
+    with pytest.raises(ValueError, match="don't fit the reference array"):
+        _read(root, array_reference="ref.csv")
