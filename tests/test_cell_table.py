@@ -1007,3 +1007,44 @@ def test_h5ad_obs_names_that_become_equal_are_refused(tmp_path: Path, other: str
 
 def test_valid_obs_names_record_no_renames(csv: Path) -> None:
     assert "renamed_columns" not in cell_table(csv, unit="um")["table"].uns["spatialdata_io"]
+
+
+def _dropseq(tmp_path: Path, comments: int) -> tuple[Path, Path]:
+    """DropSeq digital_expression (genes x beads, comment lines first) and a bead file without a header row."""
+    dge = tmp_path / "puck.digital_expression.txt.gz"
+    lines = [f"#DGE\tVERSION:1.1 line {i}" for i in range(comments)] + [
+        "GENE\tAAAC\tCCCG\tGGGT",
+        "Actb\t1\t0\t4",
+        "Gapdh\t0\t2\t3",
+    ]
+    with gzip.open(dge, "wt") as fh:
+        fh.write("\n".join(lines) + "\n")
+    beads = tmp_path / "puck_barcode_xy.txt.gz"
+    with gzip.open(beads, "wt") as fh:  # first row is a bead, not a header; one bead has no counts
+        fh.write("AAAC\t10.0\t20.0\nCCCG\t30.0\t40.0\nGGGT\t50.0\t60.0\nTTTT\t70.0\t80.0\n")
+    return dge, beads
+
+
+@pytest.mark.parametrize("comments", [0, 3])
+def test_coordinates_without_header_row(tmp_path: Path, comments: int) -> None:
+    dge, beads = _dropseq(tmp_path, comments)
+    sdata = cell_table(
+        dge,
+        beads,
+        unit="um",
+        genes_as_rows=True,
+        skiprows=comments,
+        coordinates_columns=["barcode", "x", "y"],
+        x="x",
+        y="y",
+    )
+    t = sdata.tables["table"]
+    assert t.obs_names.tolist() == ["AAAC", "CCCG", "GGGT"]  # the first bead row is data, not a header
+    assert t.var_names.tolist() == ["Actb", "Gapdh"]
+    np.testing.assert_array_equal(_dense(t.X), [[1, 0], [0, 2], [4, 3]])
+    np.testing.assert_array_equal(t.obsm["spatial"], [[10, 20], [30, 40], [50, 60]])
+
+
+def test_coordinates_columns_needs_a_coordinates_file(csv: Path) -> None:
+    with pytest.raises(ValueError, match="coordinates_columns"):
+        cell_table(csv, unit="um", coordinates_columns=["id", "x", "y"])

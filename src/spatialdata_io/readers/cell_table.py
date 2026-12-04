@@ -462,7 +462,18 @@ def _composite_index(df: pd.DataFrame, columns: Sequence[str], name: str) -> pd.
     return df.drop(columns=list(columns))
 
 
-def _read_coordinates(path: Path, *, cell_id: str | Sequence[str] | None, skiprows: int) -> pd.DataFrame:
+def _read_coordinates(
+    path: Path, *, cell_id: str | Sequence[str] | None, skiprows: int, columns: Sequence[str] | None = None
+) -> pd.DataFrame:
+    if columns is not None:  # no header row: every line is a cell, skiprows belongs to the counts file
+        ids = [cell_id] if isinstance(cell_id, str) else list(cell_id or columns[:1])
+        df = _read_delimited(path, header=None, names=list(columns), dtype=dict.fromkeys(ids, str))
+        df = _composite_index(df, ids, path.name) if len(ids) > 1 else df.set_index(ids[0])
+        df.index = pd.Index(df.index.astype(str))
+        if not df.index.is_unique:
+            dup = df.index[df.index.duplicated()].unique()[:5].tolist()
+            raise ValueError(f"Found duplicate cell ids in {path.name}, for example {dup}.")
+        return df
     if cell_id is not None and not isinstance(cell_id, str):
         df = _composite_index(_read_delimited(path, skiprows, dtype=dict.fromkeys(cell_id, str)), cell_id, path.name)
         if not df.index.is_unique:
@@ -491,8 +502,9 @@ def _read_split(
     cell_id: str | Sequence[str] | None,
     genes_as_rows: bool | None,
     skiprows: int,
+    coordinates_columns: Sequence[str] | None = None,
 ) -> tuple[pd.DataFrame | sp.spmatrix, pd.Index, pd.DataFrame, int]:
-    coords = _read_coordinates(coordinates, cell_id=cell_id, skiprows=skiprows)
+    coords = _read_coordinates(coordinates, cell_id=cell_id, skiprows=skiprows, columns=coordinates_columns)
     composite = cell_id is not None and not isinstance(cell_id, str)
     X, var_names, cell_ids = _read_counts(
         counts,
@@ -526,7 +538,15 @@ _OBSM_COORDINATE_KEYS = ("spatial", "X_spatial")
 
 
 def _read_h5ad(
-    path: Path, *, layer: str | None, coordinates: Path | None, cell_id: str | None, x: str, y: str, skiprows: int
+    path: Path,
+    *,
+    layer: str | None,
+    coordinates: Path | None,
+    cell_id: str | None,
+    x: str,
+    y: str,
+    skiprows: int,
+    coordinates_columns: Sequence[str] | None = None,
 ) -> tuple[sp.spmatrix, pd.DataFrame, pd.DataFrame, int, str, str, dict[str, str]]:
     """Read counts, ``obs`` and a coordinate source from an h5ad file.
 
@@ -564,7 +584,7 @@ def _read_h5ad(
     n_unmatched = 0
     labels: dict[str, str] = {}
     if coordinates is not None:
-        coords = _read_coordinates(coordinates, cell_id=cell_id, skiprows=skiprows)
+        coords = _read_coordinates(coordinates, cell_id=cell_id, skiprows=skiprows, columns=coordinates_columns)
         joined, n_unmatched = _join_coordinates(obs.index, coords, path.name, coordinates.name)
         obs = pd.concat([obs.drop(columns=joined.columns.intersection(obs.columns)), joined], axis=1)
     elif (x in obs.columns) != (y in obs.columns):
@@ -608,6 +628,7 @@ def cell_table(
     feature_units: Mapping[str, str] | None = None,
     pixel_size_source: str | None = None,
     spacing_um: tuple[float, float] | None = None,
+    coordinates_columns: Sequence[str] | None = None,
 ) -> SpatialData:
     """Read a cell x gene counts table with per-cell centroids.
 
@@ -641,6 +662,9 @@ def cell_table(
         ``(low, high)``: raise unless each region's median nearest-neighbour centroid distance, in µm, lies in
         this window. Checks a derived ``pixel_size`` against a known spacing (Slide-seq beads, ~10 µm). The
         measured value is recorded under ``coordinates["spacing_check"]``.
+    coordinates_columns
+        Column names of a ``coordinates`` file without a header row (e.g. Slide-seq ``barcode_xy``:
+        ``["barcode", "x", "y"]``); its first line is then read as a cell. ``cell_id`` defaults to the first name.
     x, y
         Names of the centroid columns.
     cell_id
@@ -663,7 +687,8 @@ def cell_table(
         present; ``x``, ``y`` and ``split_by`` are always included. All other columns are genes and must be
         numeric. Not allowed together with ``coordinates``.
     skiprows
-        Number of leading lines to skip before the header (of each delimited file).
+        Number of leading lines to skip before the header (of each delimited file; only of the counts file when
+        ``coordinates_columns`` is given).
     layer
         Counts source of an h5ad file: ``None`` reads ``X``, ``"raw"`` reads ``.raw.X`` (with ``.raw.var``),
         any other value reads ``layers[layer]``. There is no automatic fallback. Only ``obs`` and ``var`` are
@@ -732,6 +757,8 @@ def cell_table(
         raise ValueError(f"layer={layer!r} only applies to .h5ad input, not {counts.name}.")
     if cell_id is not None and not isinstance(cell_id, str) and (coordinates is None or name.endswith(".h5ad")):
         raise ValueError("A list of cell_id columns needs a delimited counts file and a separate coordinates file.")
+    if coordinates_columns is not None and coordinates is None:
+        raise ValueError("coordinates_columns names the columns of a coordinates file; pass coordinates too.")
     if metadata_columns is not None and coordinates is not None:
         raise ValueError(
             "metadata_columns only applies to a wide counts file; with coordinates, all its columns go to obs."
@@ -745,10 +772,16 @@ def cell_table(
             x=x,
             y=y,
             skiprows=skiprows,
+            coordinates_columns=coordinates_columns,
         )
     elif coordinates is not None:
         genes, var_names, obs, n_unmatched = _read_split(
-            counts, Path(coordinates), cell_id=cell_id, genes_as_rows=genes_as_rows, skiprows=skiprows
+            counts,
+            Path(coordinates),
+            cell_id=cell_id,
+            genes_as_rows=genes_as_rows,
+            skiprows=skiprows,
+            coordinates_columns=coordinates_columns,
         )
     elif name.endswith((".mtx", ".mtx.gz")):
         raise ValueError("A .mtx counts file needs a separate coordinates file.")
