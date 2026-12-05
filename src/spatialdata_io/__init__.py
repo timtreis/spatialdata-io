@@ -28,6 +28,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "stereoseq": "spatialdata_io.readers.stereoseq",
     "stereoseq_gef": "spatialdata_io.readers.stereoseq",
     "stereoseq_gem": "spatialdata_io.readers.stereoseq_gem",
+    "stereoseq_h5ad": "spatialdata_io.readers.stereoseq_h5ad",
     "visium": "spatialdata_io.readers.visium",
     "visium_hd": "spatialdata_io.readers.visium_hd",
     "xenium": "spatialdata_io.readers.xenium",
@@ -66,6 +67,7 @@ __all__ = [
     "stereoseq",
     "stereoseq_gef",
     "stereoseq_gem",
+    "stereoseq_h5ad",
     "visium",
     "visium_hd",
     "xenium",
@@ -128,6 +130,7 @@ if TYPE_CHECKING:
     from spatialdata_io.readers.steinbock import steinbock
     from spatialdata_io.readers.stereoseq import stereoseq, stereoseq_gef
     from spatialdata_io.readers.stereoseq_gem import stereoseq_gem
+    from spatialdata_io.readers.stereoseq_h5ad import stereoseq_h5ad
     from spatialdata_io.readers.visium import visium
     from spatialdata_io.readers.visium_hd import visium_hd
     from spatialdata_io.readers.xenium import (
