@@ -111,3 +111,20 @@ def test_cells_without_borders_are_centroid_points_with_no_size(tmp_path: Path) 
     assert get_transformation(sdata.points["GSM1_cell_centroids"], "global").scale.tolist() == [0.5, 0.5]
     u = t.uns["spatialdata_io"]
     assert (u["bin_type"], u["cell_shape"], u["resolution_nm"]) == ("cell_bins", "points: no size stated", 500)
+
+
+def test_a_raw_matrix_is_kept_when_it_differs_from_x_and_noted_when_equal(tmp_path: Path) -> None:
+    path = _bins(tmp_path, CORNERS)
+    a = ad.read_h5ad(path)
+    a.raw = a.copy()
+    a.write_h5ad(path)
+    u = stereoseq_h5ad(path)["table"].uns["spatialdata_io"]
+    assert u["raw"] == "equal to X"
+    a = ad.read_h5ad(path)
+    r = a.copy()
+    r.X = sp.csr_matrix(X * 2)
+    a.raw = r
+    a.write_h5ad(path)
+    t = stereoseq_h5ad(path)["table"]
+    np.testing.assert_array_equal(t.layers["raw"].toarray(), X * 2)
+    assert t.uns["spatialdata_io"]["raw"] == "kept as layer 'raw'"

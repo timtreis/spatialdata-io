@@ -6,6 +6,7 @@ from typing import Any, Literal
 import anndata as ad
 import numpy as np
 import pandas as pd
+import scipy.sparse as sp
 import shapely
 from geopandas import GeoDataFrame
 from spatialdata import SpatialData
@@ -113,6 +114,15 @@ def stereoseq_h5ad(
     transform = {"global": Scale([r, r], axes=("x", "y"))}
     var = adata.var.copy() if layer != "raw" else adata.raw.var.copy()
     layers = {k: v for k, v in adata.layers.items() if isinstance(k, str)}
+    raw_note = None
+    if adata.raw is not None and layer != "raw":  # never dropped: noted when equal to X, else kept as a layer
+        same_axes = adata.raw.shape == adata.shape and (adata.raw.var_names == adata.var_names).all()
+        if same_axes and (sp.csr_matrix(adata.raw.X) != sp.csr_matrix(X)).nnz == 0:
+            raw_note = "equal to X"
+        elif same_axes:
+            layers["raw"], raw_note = adata.raw.X, "kept as layer 'raw'"
+        else:
+            raise ValueError(f"{path.name}: .raw has other genes than X; pass layer='raw' to read it.")
     meta = {
         "reader": "stereoseq_h5ad",
         "bin_type": bin_type,
@@ -122,6 +132,7 @@ def stereoseq_h5ad(
         "chip": chip,
         "stereopy_uns_keys": sorted(map(str, uns.keys())),
         "layers_not_kept": [repr(k) for k in adata.layers.keys() if not isinstance(k, str)],  # not storable names
+        "raw": raw_note,
     }
     if cells:  # centroids only, no border or area: points, never circles of an invented size
         table = ad.AnnData(X=X, obs=adata.obs.copy(), var=var, layers=layers)
