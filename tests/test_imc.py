@@ -297,3 +297,16 @@ def test_fluidigm_txt_roi(tmp_path: Path) -> None:
     assert image.shape == (3, 4, 3)
     assert image.values[1, 2, 1] == 21  # CD45 at x 1, y 2
     assert sdata.attrs["imc"]["panel_metal"] == {"Patient03_ROI3_image": ["ArAr80", "Y89", "Ir191"]}
+
+
+def test_an_xlsx_panel_names_the_channels_like_a_csv_panel(tmp_path: Path) -> None:
+    import pandas as pd
+
+    pytest.importorskip("openpyxl")
+    (tmp_path / "img").mkdir()
+    tifffile.imwrite(tmp_path / "img" / "ROI1.tiff", _DATA, imagej=True)
+    panel = pd.DataFrame({"channel": ["Pr141", "Nd142", "Nd143"], "name": ["aSMA", "CD3", "MBP"], "keep": [1, 1, 1]})
+    panel.to_excel(tmp_path / "Cohort_panel.xlsx", index=False)
+    sdata = imc(tmp_path / "img" / "ROI1.tiff", panel=tmp_path / "Cohort_panel.xlsx", image_models_kwargs=_FAST)
+    assert get_channel_names(sdata.images["ROI1_image"]) == ["aSMA", "CD3", "MBP"]
+    assert sdata.attrs["imc"]["panel_metal"] == {"ROI1_image": ["Pr141", "Nd142", "Nd143"]}

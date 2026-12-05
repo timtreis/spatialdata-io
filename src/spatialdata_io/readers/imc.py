@@ -73,7 +73,8 @@ def imc(
     path
         The ROI image, or a sequence of ROI images.
     panel
-        steinbock ``panel.csv`` naming the channels of a TIFF without channel names.
+        steinbock ``panel.csv`` (or the same table as ``.xlsx``, which needs ``openpyxl``) naming the channels of a
+        TIFF without channel names.
     labels
         Segmentation masks of the ROI by name, e.g. ``{"cells": ".../masks/<roi>.tiff"}``. Each is stored as
         ``<roi>_<name>_labels`` and must have the image's shape. For several ROIs, give one mask per ROI, in the
@@ -389,7 +390,7 @@ def _panel_names(panel: Path, n_channels: int) -> tuple[list[str], list[int] | N
     as many channels as ``keep`` 1 rows, and not as many as rows, is named by the ``keep`` 1 rows. ``keep`` and the
     metals are `None` when the panel has no such column (:func:`_panel_metal_column`).
     """
-    df = pd.read_csv(panel)
+    df = pd.read_excel(panel) if panel.suffix.lower() in (".xlsx", ".xls") else pd.read_csv(panel)
     if "keep" in df.columns and len(df) != n_channels and int(df["keep"].astype(bool).sum()) == n_channels:
         logger.info(f"{panel.name}: the image has only the {n_channels} channels with keep 1; naming them by those.")
         df = df[df["keep"].astype(bool)]
