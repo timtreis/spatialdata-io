@@ -1185,3 +1185,25 @@ def test_long_counts_sum_repeated_rows_only_when_asked_and_keep_the_total(tmp_pa
     assert t.var_names.tolist() == ["Actb", "Rpl10", "unassigned_gene"]
     np.testing.assert_array_equal(_dense(t.X), [[0, 5, 3], [3, 0, 0]])
     assert t.uns["spatialdata_io"]["duplicates_summed"] == {"rows": 4, "pairs": 2, "counts": 8.0}
+
+
+def test_long_counts_keep_cells_the_annotation_does_not_list(tmp_path: Path) -> None:
+    """HDST GSM4067524: 241 spots with counts have no annotation row; their own positions place them."""
+    rows = ["472x292\t4857.79274047\t3088.45586\tActb\t1", "999x999\t10.0\t20.0\tActb\t4"]
+    ut, annot = _hdst(tmp_path, rows)
+    t = cell_table(
+        ut,
+        annot,
+        unit="px",
+        pixel_size=1.0,
+        long_format=("bc", "gene", "count"),
+        cell_id=["spot_x", "spot_y"],
+        id_separator="x",
+        x="spot_px_x",
+        y="spot_px_y",
+    )["table"]
+    assert t.obs_names.tolist() == ["472x292", "999x999"]
+    assert t.X.sum() == 5
+    np.testing.assert_allclose(t.obsm["spatial"][1], [10.0, 20.0])
+    assert t.obs["poly.ID"].tolist()[0] == "GL" and pd.isna(t.obs["poly.ID"].tolist()[1])
+    assert t.uns["spatialdata_io"]["cells_without_coordinates_row"] == 1

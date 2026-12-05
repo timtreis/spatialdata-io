@@ -568,12 +568,20 @@ def _read_long(
         own = g.first()
         own.index = own.index.astype(str)
     n_unmatched = 0
-    if coordinates is not None:
+    if coordinates is not None and own is not None:
+        # the counts place every cell; the coordinates file only annotates the cells it lists
+        coords = _read_coordinates(coordinates, cell_id=cell_id, skiprows=0, columns=coordinates_columns, sep=sep)
+        listed = cell_ids[cell_ids.isin(coords.index)]
+        if {x, y} <= set(coords.columns) and not np.allclose(
+            own.loc[listed, [x, y]].to_numpy(float), coords.loc[listed, [x, y]].to_numpy(float), atol=1e-6
+        ):
+            raise ValueError(f"The positions in {counts.name} and {coordinates.name} disagree.")
+        obs = own.loc[cell_ids].join(coords.drop(columns=[x, y], errors="ignore"))
+        n_unmatched = int((~coords.index.isin(cell_ids)).sum())
+        extra["cells_without_coordinates_row"] = int(len(cell_ids) - len(listed))
+    elif coordinates is not None:
         coords = _read_coordinates(coordinates, cell_id=cell_id, skiprows=0, columns=coordinates_columns, sep=sep)
         obs, n_unmatched = _join_coordinates(cell_ids, coords, counts.name, coordinates.name)
-        if own is not None and {x, y} <= set(obs.columns):
-            if not np.allclose(own.loc[cell_ids, [x, y]].to_numpy(float), obs[[x, y]].to_numpy(float), atol=1e-6):
-                raise ValueError(f"The positions in {counts.name} and {coordinates.name} disagree.")
     elif own is not None:
         obs = own.loc[cell_ids]
     else:
@@ -760,8 +768,9 @@ def cell_table(
     long_format
         ``(cell id, gene, count)`` columns of a long counts file, one row per cell and gene (e.g. HDST
         ``("bc", "gene", "count")``). A cell and gene listed twice raises; counts are never summed. Positions come
-        from ``coordinates`` (then ``cell_id`` names its id column or columns) or from the ``x``/``y`` columns of
-        the counts file; when both have them they must agree.
+        from the ``x``/``y`` columns of the counts file, else from ``coordinates`` (then ``cell_id`` names its id
+        column or columns). With both, the coordinates file annotates the cells it lists (its positions must agree),
+        and cells it lacks are kept and counted in ``uns["spatialdata_io"]["cells_without_coordinates_row"]``.
     empty_gene_name
         With ``long_format``: the feature name for rows whose gene is empty (e.g. ``"unassigned_gene"``), recorded
         with their row and count totals in ``uns["spatialdata_io"]["empty_gene"]``. Without it such rows raise.
