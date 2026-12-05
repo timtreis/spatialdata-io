@@ -78,3 +78,36 @@ def test_a_missing_resolution_needs_a_stated_one(tmp_path: Path) -> None:
         stereoseq_h5ad(path)
     u = stereoseq_h5ad(path, resolution_nm=500, resolution_source="paper")["table"].uns["spatialdata_io"]
     assert (u["resolution_nm"], u["resolution_source"]) == (500, "paper")
+
+
+def _cells(tmp_path: Path) -> Path:
+    """GSE293043 layout (Seurat flavour): uns has only sn = "cells"; centroids in obs x/y and obsm['spatial']."""
+    xy = [(16583.0, 2811.0), (16625.0, 2813.0), (16885.0, 2801.0)]
+    a = ad.AnnData(
+        sp.csr_matrix(X.astype(float)),
+        obs=pd.DataFrame(
+            {"nCount_Spatial": [3, 3, 4], "x": [p[0] for p in xy], "y": [p[1] for p in xy]}, index=["c0", "c1", "c2"]
+        ),
+    )
+    a.var_names = ["Actb", "Gapdh", "Mbp"]
+    a.obsm["spatial"] = np.array(xy)
+    a.uns["sn"] = pd.DataFrame({"batch": ["-1"], "sn": ["cells"]})
+    path = tmp_path / "GSM1_sample.cellbin.h5ad"
+    a.write_h5ad(path)
+    return path
+
+
+def test_cells_without_borders_are_centroid_points_with_no_size(tmp_path: Path) -> None:
+    path = _cells(tmp_path)
+    with pytest.raises(ValueError, match="resolution"):
+        stereoseq_h5ad(path)
+    sdata = stereoseq_h5ad(path, dataset_id="GSM1", resolution_nm=500, resolution_source="platform: 500 nm DNB")
+    t = sdata["table"]
+    np.testing.assert_array_equal(t.X.toarray(), X)
+    assert "spatialdata_attrs" not in t.uns  # points cannot be annotated by a table region
+    pts = sdata.points["GSM1_cell_centroids"].compute()
+    np.testing.assert_allclose(pts[["x", "y"]].to_numpy(), [[16583.0, 2811.0], [16625.0, 2813.0], [16885.0, 2801.0]])
+    assert pts["cell_id"].tolist() == ["c0", "c1", "c2"]
+    assert get_transformation(sdata.points["GSM1_cell_centroids"], "global").scale.tolist() == [0.5, 0.5]
+    u = t.uns["spatialdata_io"]
+    assert (u["bin_type"], u["cell_shape"], u["resolution_nm"]) == ("cell_bins", "points: no size stated", 500)
