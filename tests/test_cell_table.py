@@ -1207,3 +1207,27 @@ def test_long_counts_keep_cells_the_annotation_does_not_list(tmp_path: Path) -> 
     np.testing.assert_allclose(t.obsm["spatial"][1], [10.0, 20.0])
     assert t.obs["poly.ID"].tolist()[0] == "GL" and pd.isna(t.obs["poly.ID"].tolist()[1])
     assert t.uns["spatialdata_io"]["cells_without_coordinates_row"] == 1
+
+
+def test_long_counts_record_a_position_offset_only_when_asked(tmp_path: Path) -> None:
+    """HDST CN24: the counts px and the annotation px differ by 9 to 15 px on every spot."""
+    rows = ["472x292\t4867.79274047\t3088.45586\tActb\t1", "473x292\t4866.35668088\t3091.45195\tActb\t2"]
+    ut, annot = _hdst(tmp_path, rows)
+    kw: dict[str, Any] = {
+        "unit": "px",
+        "pixel_size": 1.0,
+        "long_format": ("bc", "gene", "count"),
+        "cell_id": ["spot_x", "spot_y"],
+        "id_separator": "x",
+        "x": "spot_px_x",
+        "y": "spot_px_y",
+    }
+    with pytest.raises(ValueError, match="disagree"):
+        cell_table(ut, annot, **kw)
+    t = cell_table(ut, annot, position_mismatch="record", **kw)["table"]
+    np.testing.assert_allclose(t.obsm["spatial"][:, 0], [4867.79274047, 4866.35668088])  # the counts' own px
+    assert t.obs["poly.ID"].tolist() == ["GL", "ONL"]
+    off = t.uns["spatialdata_io"]["position_offset_px"]
+    assert (
+        off["spots"] == 2 and off["max"] == pytest.approx(10.0, abs=1e-3) and off["p50"] == pytest.approx(6.5, abs=1e-3)
+    )

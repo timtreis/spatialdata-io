@@ -516,6 +516,7 @@ def _read_long(
     sep: str,
     empty_gene_name: str | None = None,
     duplicates: Literal["raise", "sum"] = "raise",
+    position_mismatch: Literal["raise", "record"] = "raise",
 ) -> tuple[sp.spmatrix, pd.Index, pd.DataFrame, int, dict[str, Any]]:
     """Cells x genes from a long table (one row per cell and gene) and the cells' positions.
 
@@ -572,10 +573,19 @@ def _read_long(
         # the counts place every cell; the coordinates file only annotates the cells it lists
         coords = _read_coordinates(coordinates, cell_id=cell_id, skiprows=0, columns=coordinates_columns, sep=sep)
         listed = cell_ids[cell_ids.isin(coords.index)]
-        if {x, y} <= set(coords.columns) and not np.allclose(
-            own.loc[listed, [x, y]].to_numpy(float), coords.loc[listed, [x, y]].to_numpy(float), atol=1e-6
-        ):
-            raise ValueError(f"The positions in {counts.name} and {coordinates.name} disagree.")
+        if {x, y} <= set(coords.columns):
+            d = np.hypot(*(own.loc[listed, [x, y]].to_numpy(float) - coords.loc[listed, [x, y]].to_numpy(float)).T)
+            if (d > 1e-3).any():  # text formatting differs below 1e-3 (e.g. 15 vs 17 digits)
+                if position_mismatch != "record":
+                    raise ValueError(
+                        f"The positions in {counts.name} and {coordinates.name} disagree (up to {d.max():.3g}); "
+                        "position_mismatch='record' places cells by the counts file and records the offset."
+                    )
+                extra["position_offset_px"] = {
+                    "p50": float(np.median(d)),
+                    "max": float(d.max()),
+                    "spots": int((d > 1e-3).sum()),
+                }
         obs = own.loc[cell_ids].join(coords.drop(columns=[x, y], errors="ignore"))
         n_unmatched = int((~coords.index.isin(cell_ids)).sum())
         extra["cells_without_coordinates_row"] = int(len(cell_ids) - len(listed))
@@ -729,6 +739,7 @@ def cell_table(
     id_separator: str = "_",
     empty_gene_name: str | None = None,
     duplicates: Literal["raise", "sum"] = "raise",
+    position_mismatch: Literal["raise", "record"] = "raise",
 ) -> SpatialData:
     """Read a cell x gene counts table with per-cell centroids.
 
@@ -778,6 +789,10 @@ def cell_table(
         With ``long_format``: ``"raise"`` (default) refuses a cell and gene listed twice; ``"sum"`` adds them up and
         records the rows, pairs and counts in ``uns["spatialdata_io"]["duplicates_summed"]``. Use it only when the
         deposit cannot tell the rows apart (e.g. two genes with one symbol and no gene ids); the total is kept.
+    position_mismatch
+        With ``long_format`` and positions in both files: ``"raise"`` (default) refuses positions that disagree;
+        ``"record"`` places the cells by the counts file and records the offset (``p50``, ``max``, ``spots``, in the
+        positions' unit) in ``uns["spatialdata_io"]["position_offset_px"]`` (HDST CN24: two pixel frames).
     id_separator
         Joins the values of a list of ``cell_id`` columns into one id (default ``"_"``; HDST array ids are
         ``"<x>x<y>"``).
@@ -870,8 +885,8 @@ def cell_table(
     genes: pd.DataFrame | sp.spmatrix
     var: pd.DataFrame | None = None
     extra: dict[str, Any] = {}
-    if (empty_gene_name is not None or duplicates != "raise") and long_format is None:
-        raise ValueError("empty_gene_name and duplicates only apply with long_format.")
+    if (empty_gene_name is not None or duplicates != "raise" or position_mismatch != "raise") and long_format is None:
+        raise ValueError("empty_gene_name, duplicates and position_mismatch only apply with long_format.")
     if layer is not None and not name.endswith(".h5ad"):
         raise ValueError(f"layer={layer!r} only applies to .h5ad input, not {counts.name}.")
     if cell_id is not None and not isinstance(cell_id, str) and (coordinates is None or name.endswith(".h5ad")):
@@ -897,6 +912,7 @@ def cell_table(
             sep=id_separator,
             empty_gene_name=empty_gene_name,
             duplicates=duplicates,
+            position_mismatch=position_mismatch,
         )
     elif name.endswith(".h5ad"):
         genes, var, obs, n_unmatched, x, y, labels = _read_h5ad(
