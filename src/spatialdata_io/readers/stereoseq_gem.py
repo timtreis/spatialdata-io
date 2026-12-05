@@ -35,7 +35,7 @@ def stereoseq_gem(
     *,
     bin_size: int = 50,
     dataset_id: str | None = None,
-    resolution_nm: int | None = None,
+    resolution_nm: float | None = None,
     resolution_source: str | None = None,
 ) -> SpatialData:
     """Read *Stereo-seq* GEM text tables (``*.gem``, ``*.tissue.gem``, ``*.cellbin.gem``, plain or gzipped).
@@ -65,7 +65,8 @@ def stereoseq_gem(
     dataset_id
         Defaults to the chip id parsed from the file name, as for :func:`spatialdata_io.stereoseq_gef`.
     resolution_nm
-        Centre distance of neighbouring x/y positions in nm (positive integer), when it is not Stereo-seq's 500 nm.
+        Centre distance of neighbouring x/y positions in nm (positive, may be fractional: Nova-ST's is 25000 / 728),
+        when it is not Stereo-seq's 500 nm.
         Needs ``resolution_source``.
     resolution_source
         Where ``resolution_nm`` comes from (e.g. a quoted paper), recorded in ``uns["spatialdata_io"]``.
@@ -84,10 +85,13 @@ def stereoseq_gem(
     if (resolution_nm is None) != (resolution_source is None):
         raise ValueError("`resolution_nm` and `resolution_source` go together: a stated pitch needs its source.")
     if resolution_nm is not None and (
-        isinstance(resolution_nm, bool) or not isinstance(resolution_nm, int | np.integer) or resolution_nm <= 0
+        isinstance(resolution_nm, bool)
+        or not isinstance(resolution_nm, int | float | np.integer | np.floating)
+        or not np.isfinite(resolution_nm)
+        or resolution_nm <= 0
     ):
-        raise ValueError(f"`resolution_nm` must be a positive integer, got {resolution_nm!r}.")
-    nm = int(resolution_nm) if resolution_nm is not None else _GEF_PLATFORM_RESOLUTION_NM
+        raise ValueError(f"`resolution_nm` must be a positive number, got {resolution_nm!r}.")
+    nm = resolution_nm if resolution_nm is not None else _GEF_PLATFORM_RESOLUTION_NM
     r = nm / 1000
     transform = {"global": Scale([r, r], axes=("x", "y"))}
     meta: dict[str, Any] = {

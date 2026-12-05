@@ -100,3 +100,15 @@ def test_a_resolution_needs_its_source_and_must_be_positive(tmp_path: Path, kwar
     gem = _write_gem(tmp_path / "GSM1_CHIP.gem", [(g, x, y, c, c) for g, x, y, c in BIN1_ROWS])
     with pytest.raises(ValueError, match="resolution"):
         stereoseq_gem(gem, bin_size=2, **kwargs)
+
+
+def test_a_fractional_resolution_keeps_its_scale(tmp_path: Path) -> None:
+    """Nova-ST: 728 GEM units = 25 µm, so one unit is 25000 / 728 nm (34.34 nm, not 34)."""
+    from spatialdata.transformations import get_transformation
+
+    gem = _write_gem(tmp_path / "GSM1_CHIP.gem", [(g, x, y, c, c) for g, x, y, c in BIN1_ROWS])
+    sdata = stereoseq_gem(gem, bin_size=728, resolution_nm=25000 / 728, resolution_source="728 units = 25 um")
+    region = sdata["table"].uns["spatialdata_attrs"]["region"]
+    assert region == "CHIP_square_025um"
+    assert get_transformation(sdata.shapes[region], "global").scale[0] == pytest.approx(25 / 728)
+    assert sdata["table"].uns["spatialdata_io"]["bin_size_um"] == pytest.approx(25.0)

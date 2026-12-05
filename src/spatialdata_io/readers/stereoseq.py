@@ -439,9 +439,12 @@ def _resolution_nm(*files: h5py.File) -> tuple[int, str]:
     return _GEF_PLATFORM_RESOLUTION_NM, "platform_default"
 
 
-def _bin_name(bin_size: int, resolution_nm: int) -> str:
-    """Name of a square bin, e.g. ``square_025um`` (bin 50 at 500 nm) or ``square_002p5um`` (bin 5)."""
-    nm = bin_size * resolution_nm
+def _bin_name(bin_size: int, resolution_nm: float) -> str:
+    """Name of a square bin, e.g. ``square_025um`` (bin 50 at 500 nm) or ``square_002p5um`` (bin 5).
+
+    The width is rounded to whole nm (Nova-ST: bin 728 at 25000 / 728 nm is ``square_025um``).
+    """
+    nm = round(bin_size * resolution_nm)
     um, rem = divmod(nm, 1000)
     if rem == 0:
         return f"square_{um:03d}um"
