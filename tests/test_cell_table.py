@@ -1133,3 +1133,18 @@ def test_long_counts_refuse_positions_that_disagree_with_the_coordinates_file(tm
             x="spot_px_x",
             y="spot_px_y",
         )
+
+
+def test_long_counts_keep_na_as_a_name_and_refuse_an_empty_one(tmp_path: Path) -> None:
+    ut, _ = _hdst(tmp_path, ["1x1\t1\t1\tNA\t2", "1x1\t1\t1\tActb\t1"])
+    kw: dict[str, Any] = {
+        "unit": "px",
+        "pixel_size": 1.0,
+        "long_format": ("bc", "gene", "count"),
+        "x": "spot_px_x",
+        "y": "spot_px_y",
+    }
+    assert sorted(cell_table(ut, **kw)["table"].var_names) == ["Actb", "NA"]
+    ut, _ = _hdst(tmp_path, ["1x1\t1\t1\t\t2", "1x1\t1\t1\tActb\t1"])
+    with pytest.raises(ValueError, match="empty 'gene'"):
+        cell_table(ut, **kw)

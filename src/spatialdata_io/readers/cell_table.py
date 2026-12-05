@@ -521,9 +521,14 @@ def _read_long(
     which must hold one position per cell. When both have them, they must agree.
     """
     id_col, gene_col, count_col = columns
-    df = _read_delimited(counts, skiprows, dtype={id_col: str, gene_col: str})
+    # names stay text: "NA" or "nan" is a name, never a missing value
+    df = _read_delimited(counts, skiprows, dtype={id_col: str, gene_col: str}, keep_default_na=False, na_values={})
     if missing := [c for c in (id_col, gene_col, count_col) if c not in df.columns]:
         raise ValueError(f"Columns {missing} not found in {counts.name}; available columns: {list(df.columns)[:10]}.")
+    for col in (id_col, gene_col):
+        if (empty := df[col] == "").any():
+            ex = df.loc[empty].head(3).values.tolist()
+            raise ValueError(f"{counts.name}: {int(empty.sum())} rows have an empty {col!r}, for example {ex}.")
     if (dup := df.duplicated([id_col, gene_col])).any():
         ex = df.loc[dup, [id_col, gene_col]].head(3).values.tolist()
         raise ValueError(f"{counts.name} lists a cell and gene twice, for example {ex}; counts are never summed.")
