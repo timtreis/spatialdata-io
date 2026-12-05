@@ -391,6 +391,7 @@ def _read_counts(
     coord_ids: pd.Index,
     skiprows: int,
     id_columns: Sequence[str] | None = None,
+    sep: str = "_",
 ) -> tuple[pd.DataFrame | sp.spmatrix, pd.Index, pd.Index]:
     """Read a counts file with its own axis labels and return cells x genes.
 
@@ -439,7 +440,7 @@ def _read_counts(
 
     if id_columns is not None:  # a separate counts file keyed by several columns, e.g. CosMx exprMat (fov, cell_ID)
         df = _composite_index(
-            _read_delimited(path, skiprows, dtype=dict.fromkeys(id_columns, str)), id_columns, path.name
+            _read_delimited(path, skiprows, dtype=dict.fromkeys(id_columns, str)), id_columns, path.name, sep
         )
     else:
         df = _read_delimited(path, skiprows, dtype={0: str})
@@ -453,29 +454,36 @@ def _read_counts(
     return df, pd.Index(df.columns), pd.Index(df.index)
 
 
-def _composite_index(df: pd.DataFrame, columns: Sequence[str], name: str) -> pd.DataFrame:
+def _composite_index(df: pd.DataFrame, columns: Sequence[str], name: str, sep: str = "_") -> pd.DataFrame:
     """Index ``df`` by its ``columns`` joined with ``_`` (e.g. CosMx ``fov`` + ``cell_ID``) and drop them."""
     missing = [c for c in columns if c not in df.columns]
     if missing:
         raise ValueError(f"Id columns {missing} not found in {name}; available columns: {list(df.columns)[:10]}.")
-    df.index = pd.Index(df[list(columns)].astype(str).agg("_".join, axis=1), name="_".join(columns))
+    df.index = pd.Index(df[list(columns)].astype(str).agg(sep.join, axis=1), name="_".join(columns))
     return df.drop(columns=list(columns))
 
 
 def _read_coordinates(
-    path: Path, *, cell_id: str | Sequence[str] | None, skiprows: int, columns: Sequence[str] | None = None
+    path: Path,
+    *,
+    cell_id: str | Sequence[str] | None,
+    skiprows: int,
+    columns: Sequence[str] | None = None,
+    sep: str = "_",
 ) -> pd.DataFrame:
     if columns is not None:  # no header row: every line is a cell, skiprows belongs to the counts file
         ids = [cell_id] if isinstance(cell_id, str) else list(cell_id or columns[:1])
         df = _read_delimited(path, header=None, names=list(columns), dtype=dict.fromkeys(ids, str))
-        df = _composite_index(df, ids, path.name) if len(ids) > 1 else df.set_index(ids[0])
+        df = _composite_index(df, ids, path.name, sep) if len(ids) > 1 else df.set_index(ids[0])
         df.index = pd.Index(df.index.astype(str))
         if not df.index.is_unique:
             dup = df.index[df.index.duplicated()].unique()[:5].tolist()
             raise ValueError(f"Found duplicate cell ids in {path.name}, for example {dup}.")
         return df
     if cell_id is not None and not isinstance(cell_id, str):
-        df = _composite_index(_read_delimited(path, skiprows, dtype=dict.fromkeys(cell_id, str)), cell_id, path.name)
+        df = _composite_index(
+            _read_delimited(path, skiprows, dtype=dict.fromkeys(cell_id, str)), cell_id, path.name, sep
+        )
         if not df.index.is_unique:
             dup = df.index[df.index.duplicated()].unique()[:5].tolist()
             raise ValueError(f"Found duplicate cell ids in {path.name}, for example {dup}.")
@@ -495,6 +503,55 @@ def _read_coordinates(
     return df
 
 
+def _read_long(
+    counts: Path,
+    coordinates: Path | None,
+    *,
+    columns: Sequence[str],
+    x: str,
+    y: str,
+    cell_id: str | Sequence[str] | None,
+    skiprows: int,
+    coordinates_columns: Sequence[str] | None,
+    sep: str,
+) -> tuple[sp.spmatrix, pd.Index, pd.DataFrame, int]:
+    """Cells x genes from a long table (one row per cell and gene) and the cells' positions.
+
+    Positions come from ``coordinates`` (joined by cell id) or else from the ``x``/``y`` columns of the long table,
+    which must hold one position per cell. When both have them, they must agree.
+    """
+    id_col, gene_col, count_col = columns
+    df = _read_delimited(counts, skiprows, dtype={id_col: str, gene_col: str})
+    if missing := [c for c in (id_col, gene_col, count_col) if c not in df.columns]:
+        raise ValueError(f"Columns {missing} not found in {counts.name}; available columns: {list(df.columns)[:10]}.")
+    if (dup := df.duplicated([id_col, gene_col])).any():
+        ex = df.loc[dup, [id_col, gene_col]].head(3).values.tolist()
+        raise ValueError(f"{counts.name} lists a cell and gene twice, for example {ex}; counts are never summed.")
+    cells, rows = np.unique(df[id_col].to_numpy(), return_inverse=True)
+    genes, cols = np.unique(df[gene_col].to_numpy(), return_inverse=True)
+    X = sp.csr_matrix((df[count_col].to_numpy(), (rows, cols)), shape=(len(cells), len(genes)))
+    cell_ids = pd.Index(cells.astype(str))
+    own = None
+    if x in df.columns and y in df.columns:
+        g = df.groupby(id_col, sort=True)[[x, y]]
+        if (g.nunique() > 1).any(axis=None):
+            raise ValueError(f"{counts.name}: a cell has more than one position in {x!r}/{y!r}.")
+        own = g.first()
+        own.index = own.index.astype(str)
+    n_unmatched = 0
+    if coordinates is not None:
+        coords = _read_coordinates(coordinates, cell_id=cell_id, skiprows=0, columns=coordinates_columns, sep=sep)
+        obs, n_unmatched = _join_coordinates(cell_ids, coords, counts.name, coordinates.name)
+        if own is not None and {x, y} <= set(obs.columns):
+            if not np.allclose(own.loc[cell_ids, [x, y]].to_numpy(float), obs[[x, y]].to_numpy(float), atol=1e-6):
+                raise ValueError(f"The positions in {counts.name} and {coordinates.name} disagree.")
+    elif own is not None:
+        obs = own.loc[cell_ids]
+    else:
+        raise ValueError(f"No positions: {counts.name} has no {x!r}/{y!r} columns and no coordinates file was given.")
+    return X, pd.Index(genes.astype(str)), obs, n_unmatched
+
+
 def _read_split(
     counts: Path,
     coordinates: Path,
@@ -503,8 +560,9 @@ def _read_split(
     genes_as_rows: bool | None,
     skiprows: int,
     coordinates_columns: Sequence[str] | None = None,
+    sep: str = "_",
 ) -> tuple[pd.DataFrame | sp.spmatrix, pd.Index, pd.DataFrame, int]:
-    coords = _read_coordinates(coordinates, cell_id=cell_id, skiprows=skiprows, columns=coordinates_columns)
+    coords = _read_coordinates(coordinates, cell_id=cell_id, skiprows=skiprows, columns=coordinates_columns, sep=sep)
     composite = cell_id is not None and not isinstance(cell_id, str)
     X, var_names, cell_ids = _read_counts(
         counts,
@@ -512,6 +570,7 @@ def _read_split(
         coord_ids=coords.index,
         skiprows=skiprows,
         id_columns=cell_id if composite else None,
+        sep=sep,
     )
     obs, n_unmatched = _join_coordinates(cell_ids, coords, counts.name, coordinates.name)
     return X, var_names, obs, n_unmatched
@@ -629,6 +688,8 @@ def cell_table(
     pixel_size_source: str | None = None,
     spacing_um: tuple[float, float] | None = None,
     coordinates_columns: Sequence[str] | None = None,
+    long_format: Sequence[str] | None = None,
+    id_separator: str = "_",
 ) -> SpatialData:
     """Read a cell x gene counts table with per-cell centroids.
 
@@ -665,6 +726,14 @@ def cell_table(
     coordinates_columns
         Column names of a ``coordinates`` file without a header row (e.g. Slide-seq ``barcode_xy``:
         ``["barcode", "x", "y"]``); its first line is then read as a cell. ``cell_id`` defaults to the first name.
+    long_format
+        ``(cell id, gene, count)`` columns of a long counts file, one row per cell and gene (e.g. HDST
+        ``("bc", "gene", "count")``). A cell and gene listed twice raises; counts are never summed. Positions come
+        from ``coordinates`` (then ``cell_id`` names its id column or columns) or from the ``x``/``y`` columns of
+        the counts file; when both have them they must agree.
+    id_separator
+        Joins the values of a list of ``cell_id`` columns into one id (default ``"_"``; HDST array ids are
+        ``"<x>x<y>"``).
     x, y
         Names of the centroid columns.
     cell_id
@@ -763,7 +832,21 @@ def cell_table(
         raise ValueError(
             "metadata_columns only applies to a wide counts file; with coordinates, all its columns go to obs."
         )
-    if name.endswith(".h5ad"):
+    if long_format is not None:
+        if name.endswith((".h5ad", ".mtx", ".mtx.gz")):
+            raise ValueError(f"long_format needs a delimited counts file, not {counts.name}.")
+        genes, var_names, obs, n_unmatched = _read_long(
+            counts,
+            Path(coordinates) if coordinates is not None else None,
+            columns=long_format,
+            x=x,
+            y=y,
+            cell_id=cell_id,
+            skiprows=skiprows,
+            coordinates_columns=coordinates_columns,
+            sep=id_separator,
+        )
+    elif name.endswith(".h5ad"):
         genes, var, obs, n_unmatched, x, y, labels = _read_h5ad(
             counts,
             layer=layer,
@@ -782,6 +865,7 @@ def cell_table(
             genes_as_rows=genes_as_rows,
             skiprows=skiprows,
             coordinates_columns=coordinates_columns,
+            sep=id_separator,
         )
     elif name.endswith((".mtx", ".mtx.gz")):
         raise ValueError("A .mtx counts file needs a separate coordinates file.")

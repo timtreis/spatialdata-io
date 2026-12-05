@@ -1048,3 +1048,88 @@ def test_coordinates_without_header_row(tmp_path: Path, comments: int) -> None:
 def test_coordinates_columns_needs_a_coordinates_file(csv: Path) -> None:
     with pytest.raises(ValueError, match="coordinates_columns"):
         cell_table(csv, unit="um", coordinates_columns=["id", "x", "y"])
+
+
+def _hdst(tmp_path: Path, rows: list[str] | None = None) -> tuple[Path, Path]:
+    """HDST-like long counts (one row per spot and gene) and its annotation (array x/y, pixels, region)."""
+    ut = tmp_path / "CN13_filtered_red_ut.tsv"
+    ut.write_text(
+        "bc\tspot_px_x\tspot_px_y\tgene\tcount\n"
+        + "\n".join(
+            rows
+            or [
+                "472x292\t4857.79274047\t3088.45586\tActb\t1",
+                "472x292\t4857.79274047\t3088.45586\tGapdh\t3",
+                "473x292\t4866.35668088\t3088.45195\tActb\t2",
+            ]
+        )
+        + "\n"
+    )
+    annot = tmp_path / "CN13_barcodes_under_tissue_annot.tsv"
+    annot.write_text(
+        "spot_x\tspot_y\tspot_px_x\tspot_px_y\tpoly.ID\n"
+        "472\t292\t4857.792740470029\t3088.455860995\tGL\n"
+        "473\t292\t4866.356680880\t3088.451954\tONL\n"
+        "474\t292\t4874.920621\t3088.448048\tONL\n"  # under tissue, no counts
+    )
+    return ut, annot
+
+
+def test_long_counts_with_positions_in_the_same_file(tmp_path: Path) -> None:
+    ut, _ = _hdst(tmp_path)
+    t = cell_table(ut, unit="px", pixel_size=1.0, long_format=("bc", "gene", "count"), x="spot_px_x", y="spot_px_y")[
+        "table"
+    ]
+    assert t.obs_names.tolist() == ["472x292", "473x292"]
+    assert t.var_names.tolist() == ["Actb", "Gapdh"]
+    np.testing.assert_array_equal(_dense(t.X), [[1, 3], [2, 0]])
+    np.testing.assert_allclose(t.obsm["spatial"][:, 0], [4857.79274047, 4866.35668088])
+
+
+def test_long_counts_joined_to_an_annotation_by_array_position(tmp_path: Path) -> None:
+    ut, annot = _hdst(tmp_path)
+    t = cell_table(
+        ut,
+        annot,
+        unit="px",
+        pixel_size=1.0,
+        long_format=("bc", "gene", "count"),
+        cell_id=["spot_x", "spot_y"],
+        id_separator="x",
+        x="spot_px_x",
+        y="spot_px_y",
+    )["table"]
+    assert t.obs_names.tolist() == ["472x292", "473x292"]
+    assert t.obs["poly.ID"].tolist() == ["GL", "ONL"]
+    assert t.uns["spatialdata_io"]["n_coordinates_unmatched"] == 1  # the spot without counts
+    np.testing.assert_array_equal(_dense(t.X), [[1, 3], [2, 0]])
+
+
+@pytest.mark.parametrize(
+    ("rows", "match"),
+    [
+        (["1x1\t1\t1\tActb\t1", "1x1\t1\t1\tActb\t2"], "twice"),
+        (["1x1\t1\t1\tActb\t1", "1x1\t9\t1\tGapdh\t2"], "more than one position"),
+    ],
+    ids=["duplicate cell and gene", "two positions for one cell"],
+)
+def test_long_counts_refuse_ambiguous_rows(tmp_path: Path, rows: list[str], match: str) -> None:
+    ut, _ = _hdst(tmp_path, rows)
+    with pytest.raises(ValueError, match=match):
+        cell_table(ut, unit="px", pixel_size=1.0, long_format=("bc", "gene", "count"), x="spot_px_x", y="spot_px_y")
+
+
+def test_long_counts_refuse_positions_that_disagree_with_the_coordinates_file(tmp_path: Path) -> None:
+    ut, annot = _hdst(tmp_path, ["472x292\t1.0\t3088.45586\tActb\t1"])
+    with pytest.raises(ValueError, match="disagree"):
+        cell_table(
+            ut,
+            annot,
+            unit="px",
+            pixel_size=1.0,
+            long_format=("bc", "gene", "count"),
+            cell_id=["spot_x", "spot_y"],
+            id_separator="x",
+            x="spot_px_x",
+            y="spot_px_y",
+        )
