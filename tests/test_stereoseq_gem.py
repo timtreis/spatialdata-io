@@ -79,3 +79,24 @@ def test_gem_with_gene_name_column_and_no_header(tmp_path: Path) -> None:
     path.write_text("geneName\tx\ty\tMIDCount\n" + "".join("\t".join(map(str, r)) + "\n" for r in rows))
     table = stereoseq_gem(path, bin_size=2)["table"]
     assert sorted(table.var_names) == ["Cd8a", "Gnai3"] and table.X.sum() == 6
+
+
+def test_a_stated_resolution_scales_the_bins_and_is_recorded(tmp_path: Path) -> None:
+    from spatialdata.transformations import get_transformation
+
+    gem = _write_gem(tmp_path / "GSM1_CHIP.gem", [(g, x, y, c, c) for g, x, y, c in BIN1_ROWS])
+    sdata = stereoseq_gem(gem, bin_size=2, resolution_nm=700, resolution_source="paper: 0.7 um pitch")
+    uns = sdata["table"].uns["spatialdata_io"]
+    assert (uns["resolution_nm"], uns["resolution_source"], uns["bin_size_um"]) == (700, "paper: 0.7 um pitch", 1.4)
+    region = sdata["table"].uns["spatialdata_attrs"]["region"]
+    assert region == "CHIP_square_001p4um"
+    assert get_transformation(sdata.shapes[region], "global").scale.tolist() == [0.7, 0.7]
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"resolution_nm": 700}, {"resolution_source": "paper"}, {"resolution_nm": 0, "resolution_source": "x"}]
+)
+def test_a_resolution_needs_its_source_and_must_be_positive(tmp_path: Path, kwargs: dict) -> None:
+    gem = _write_gem(tmp_path / "GSM1_CHIP.gem", [(g, x, y, c, c) for g, x, y, c in BIN1_ROWS])
+    with pytest.raises(ValueError, match="resolution"):
+        stereoseq_gem(gem, bin_size=2, **kwargs)

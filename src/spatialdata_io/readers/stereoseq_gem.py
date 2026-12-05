@@ -35,6 +35,8 @@ def stereoseq_gem(
     *,
     bin_size: int = 50,
     dataset_id: str | None = None,
+    resolution_nm: int | None = None,
+    resolution_source: str | None = None,
 ) -> SpatialData:
     """Read *Stereo-seq* GEM text tables (``*.gem``, ``*.tissue.gem``, ``*.cellbin.gem``, plain or gzipped).
 
@@ -47,7 +49,8 @@ def stereoseq_gem(
         - a cell's outline is the convex hull of its DNB squares (a GEM has no cell polygons and lists only the DNBs
           that captured reads), ``uns["spatialdata_io"]["cell_geometry"]`` says so, and its ``obs`` has ``dnbCount``
           only;
-        - the DNB pitch is the 500 nm platform value (a GEM states none), ``resolution_source="platform_default"``;
+        - the DNB pitch is the 500 nm platform value (a GEM states none), ``resolution_source="platform_default"``,
+          unless ``resolution_nm`` states another (e.g. a GEM written by another platform, such as Nova-ST);
         - ``uns["spatialdata_io"]["gem_header"]`` keeps the header lines; x/y are kept as written (the offsets are
           not applied).
 
@@ -61,6 +64,11 @@ def stereoseq_gem(
         Bin size in DNB (positive integer) for the square-bin table.
     dataset_id
         Defaults to the chip id parsed from the file name, as for :func:`spatialdata_io.stereoseq_gef`.
+    resolution_nm
+        Centre distance of neighbouring x/y positions in nm (positive integer), when it is not Stereo-seq's 500 nm.
+        Needs ``resolution_source``.
+    resolution_source
+        Where ``resolution_nm`` comes from (e.g. a quoted paper), recorded in ``uns["spatialdata_io"]``.
 
     Returns
     -------
@@ -73,12 +81,19 @@ def stereoseq_gem(
     primary = Path(gem if gem is not None else cellbin_gem)  # type: ignore[arg-type]
     dataset_id = dataset_id or _default_dataset_id(primary)
     check_valid_name(f"{dataset_id}_cell_boundaries")
-    r = _GEF_PLATFORM_RESOLUTION_NM / 1000
+    if (resolution_nm is None) != (resolution_source is None):
+        raise ValueError("`resolution_nm` and `resolution_source` go together: a stated pitch needs its source.")
+    if resolution_nm is not None and (
+        isinstance(resolution_nm, bool) or not isinstance(resolution_nm, int | np.integer) or resolution_nm <= 0
+    ):
+        raise ValueError(f"`resolution_nm` must be a positive integer, got {resolution_nm!r}.")
+    nm = int(resolution_nm) if resolution_nm is not None else _GEF_PLATFORM_RESOLUTION_NM
+    r = nm / 1000
     transform = {"global": Scale([r, r], axes=("x", "y"))}
     meta: dict[str, Any] = {
         "reader": "stereoseq_gem",
-        "resolution_nm": _GEF_PLATFORM_RESOLUTION_NM,
-        "resolution_source": "platform_default",
+        "resolution_nm": nm,
+        "resolution_source": resolution_source or "platform_default",
         "bin_size_dnb": int(bin_size),
         "bin_size_um": bin_size * r,
     }
@@ -94,11 +109,11 @@ def stereoseq_gem(
         shapes[region] = cell_shapes
     if gem is not None:
         header, df = _read_gem(Path(gem), cells=False)
-        region = f"{dataset_id}_{_bin_name(bin_size, _GEF_PLATFORM_RESOLUTION_NM)}"
+        region = f"{dataset_id}_{_bin_name(bin_size, nm)}"
         adata, squares = _bins(df, bin_size, region, transform)
         adata.uns["spatialdata_io"] = meta | {"gem_header": header}
         _set_observation_unit(adata, None, meta["bin_size_um"])
-        name = _bin_name(bin_size, _GEF_PLATFORM_RESOLUTION_NM) if cellbin_gem is not None else "table"
+        name = _bin_name(bin_size, nm) if cellbin_gem is not None else "table"
         tables[name] = TableModel.parse(adata, region=region, region_key="region", instance_key="bin_id")
         shapes[region] = squares
     return _set_reader_metadata(SpatialData(tables=tables, shapes=shapes), "stereoseq_gem")
