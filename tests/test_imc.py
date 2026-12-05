@@ -310,3 +310,20 @@ def test_an_xlsx_panel_names_the_channels_like_a_csv_panel(tmp_path: Path) -> No
     sdata = imc(tmp_path / "img" / "ROI1.tiff", panel=tmp_path / "Cohort_panel.xlsx", image_models_kwargs=_FAST)
     assert get_channel_names(sdata.images["ROI1_image"]) == ["aSMA", "CD3", "MBP"]
     assert sdata.attrs["imc"]["panel_metal"] == {"ROI1_image": ["Pr141", "Nd142", "Nd143"]}
+
+
+def test_a_panel_names_the_channels_from_a_stated_column(tmp_path: Path) -> None:
+    """zenodo:10794904's panel: Channel, MetalTag, Target, Comment (no ``name`` column)."""
+    (tmp_path / "img").mkdir()
+    tifffile.imwrite(tmp_path / "img" / "ROI1.tiff", _DATA, imagej=True)
+    (tmp_path / "panel.csv").write_text("Channel,MetalTag,Target,Comment\n1,89Y,CD45,\n2,113In,VEGF,\n3,141Pr,SMA,\n")
+    sdata = imc(
+        tmp_path / "img" / "ROI1.tiff",
+        panel=tmp_path / "panel.csv",
+        panel_name_column="Target",
+        image_models_kwargs=_FAST,
+    )
+    assert get_channel_names(sdata.images["ROI1_image"]) == ["CD45", "VEGF", "SMA"]
+    assert sdata.attrs["imc"]["panel_metal"] == {"ROI1_image": ["89Y", "113In", "141Pr"]}
+    with pytest.raises(ValueError, match="Target"):
+        imc(tmp_path / "img" / "ROI1.tiff", panel=tmp_path / "panel.csv", image_models_kwargs=_FAST)

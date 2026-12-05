@@ -35,6 +35,7 @@ def imc(
     path: str | Path | Sequence[str | Path],
     *,
     panel: str | Path | None = None,
+    panel_name_column: str = "name",
     labels: Mapping[str, str | Path | Sequence[str | Path]] = MappingProxyType({}),
     image_models_kwargs: Mapping[str, Any] = MappingProxyType({}),
     labels_models_kwargs: Mapping[str, Any] = MappingProxyType({}),
@@ -75,6 +76,8 @@ def imc(
     panel
         steinbock ``panel.csv`` (or the same table as ``.xlsx``, which needs ``openpyxl``) naming the channels of a
         TIFF without channel names.
+    panel_name_column
+        The ``panel`` column holding the channel names (steinbock: ``name``; e.g. ``Target`` in other panels).
     labels
         Segmentation masks of the ROI by name, e.g. ``{"cells": ".../masks/<roi>.tiff"}``. Each is stored as
         ``<roi>_<name>_labels`` and must have the image's shape. For several ROIs, give one mask per ROI, in the
@@ -104,6 +107,7 @@ def imc(
         im, lab, keep, metals = _read_roi(
             roi_path,
             panel,
+            panel_name_column,
             {name: m[i] for name, m in roi_labels.items()},
             {cs: Identity()},
             image_models_kwargs,
@@ -251,6 +255,7 @@ def _stage_transform(acq: Any) -> BaseTransformation | None:
 def _read_roi(
     path: Path,
     panel: str | Path | None,
+    panel_name_column: str,
     labels: Mapping[str, Path],
     transformations: dict[str, Any],
     image_models_kwargs: Mapping[str, Any],
@@ -267,7 +272,7 @@ def _read_roi(
     else:
         image, names = _read_tiff(path)
         if names is None and panel is not None:
-            names, keep, metals = _panel_names(Path(panel), image.shape[0])
+            names, keep, metals = _panel_names(Path(panel), image.shape[0], panel_name_column)
         elif names is None:
             names = [f"ch{i}" for i in range(image.shape[0])]
     if len(names) != image.shape[0]:
@@ -383,7 +388,9 @@ def _roi_name(path: Path) -> str:
     return sanitize_name(_ROI_SUFFIX.sub("", path.name))
 
 
-def _panel_names(panel: Path, n_channels: int) -> tuple[list[str], list[int] | None, list[str] | None]:
+def _panel_names(
+    panel: Path, n_channels: int, name_column: str = "name"
+) -> tuple[list[str], list[int] | None, list[str] | None]:
     """The channel names of a steinbock ``panel.csv``, its ``keep`` values and each channel's metal tag.
 
     steinbock's ``preprocess imc images`` writes every panel channel, so all rows name the channels. Only a TIFF with
@@ -391,13 +398,17 @@ def _panel_names(panel: Path, n_channels: int) -> tuple[list[str], list[int] | N
     metals are `None` when the panel has no such column (:func:`_panel_metal_column`).
     """
     df = pd.read_excel(panel) if panel.suffix.lower() in (".xlsx", ".xls") else pd.read_csv(panel)
+    if name_column not in df.columns:
+        raise ValueError(
+            f"{panel.name} has no {name_column!r} column (set panel_name_column); columns: {list(df.columns)}"
+        )
     if "keep" in df.columns and len(df) != n_channels and int(df["keep"].astype(bool).sum()) == n_channels:
         logger.info(f"{panel.name}: the image has only the {n_channels} channels with keep 1; naming them by those.")
         df = df[df["keep"].astype(bool)]
     keep = df["keep"].astype(int).tolist() if "keep" in df.columns else None
     metal = _panel_metal_column(df)
     metals = [str(m) for m in df[metal]] if metal is not None else None
-    return [str(n) for n in df["name"]], keep, metals
+    return [str(n) for n in df[name_column]], keep, metals
 
 
 _METAL_COLUMNS = ("metal", "metaltag", "metal_tag")
