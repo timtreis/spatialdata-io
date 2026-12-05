@@ -1165,3 +1165,23 @@ def test_long_counts_keep_empty_genes_under_a_stated_name(tmp_path: Path) -> Non
     assert t.uns["spatialdata_io"]["empty_gene"] == {"name": "unassigned_gene", "rows": 2, "counts": 5.0}
     with pytest.raises(ValueError, match="already a gene"):
         cell_table(ut, empty_gene_name="Actb", **kw)
+
+
+def test_long_counts_sum_repeated_rows_only_when_asked_and_keep_the_total(tmp_path: Path) -> None:
+    rows = ["1x1\t1\t1\t\t2", "1x1\t1\t1\t\t1", "1x1\t1\t1\tRpl10\t1", "1x1\t1\t1\tRpl10\t4", "2x1\t2\t1\tActb\t3"]
+    ut, _ = _hdst(tmp_path, rows)
+    kw: dict[str, Any] = {
+        "unit": "px",
+        "pixel_size": 1.0,
+        "long_format": ("bc", "gene", "count"),
+        "x": "spot_px_x",
+        "y": "spot_px_y",
+        "empty_gene_name": "unassigned_gene",
+    }
+    with pytest.raises(ValueError, match="twice"):
+        cell_table(ut, **kw)
+    t = cell_table(ut, duplicates="sum", **kw)["table"]
+    assert t.X.sum() == 11  # the file's count sum: nothing lost
+    assert t.var_names.tolist() == ["Actb", "Rpl10", "unassigned_gene"]
+    np.testing.assert_array_equal(_dense(t.X), [[0, 5, 3], [3, 0, 0]])
+    assert t.uns["spatialdata_io"]["duplicates_summed"] == {"rows": 4, "pairs": 2, "counts": 8.0}
