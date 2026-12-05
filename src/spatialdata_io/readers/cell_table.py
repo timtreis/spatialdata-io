@@ -517,6 +517,8 @@ def _read_long(
     empty_gene_name: str | None = None,
     duplicates: Literal["raise", "sum"] = "raise",
     position_mismatch: Literal["raise", "record"] = "raise",
+    index_labels: Sequence[str | Path] | None = None,
+    index_base: int = 1,
 ) -> tuple[sp.spmatrix, pd.Index, pd.DataFrame, int, dict[str, Any]]:
     """Cells x genes from a long table (one row per cell and gene) and the cells' positions.
 
@@ -557,8 +559,23 @@ def _read_long(
             "pairs": int(df.loc[dup, [id_col, gene_col]].drop_duplicates().shape[0]),
             "counts": float(pd.to_numeric(df.loc[dup, count_col]).sum()),
         }
-    cells, rows = np.unique(df[id_col].to_numpy(), return_inverse=True)
-    genes, cols = np.unique(df[gene_col].to_numpy(), return_inverse=True)
+    if index_labels is not None:  # the id and gene columns index the first column of two label files
+        cells, genes = (
+            _read_delimited(Path(p), usecols=[0], dtype=str, keep_default_na=False).iloc[:, 0].to_numpy()
+            for p in index_labels
+        )
+        if len(set(cells)) != len(cells):
+            raise ValueError(f"{Path(index_labels[0]).name}: cell names repeat.")
+        rows, cols = (pd.to_numeric(df[c]).to_numpy() - index_base for c in (id_col, gene_col))
+        for idx, n, c in ((rows, len(cells), id_col), (cols, len(genes), gene_col)):
+            if idx.min() < 0 or idx.max() >= n:
+                raise ValueError(
+                    f"{counts.name}: {c!r} index {int(idx.max()) + index_base} or {int(idx.min()) + index_base} is "
+                    f"outside the {n} labels with index_base={index_base}."
+                )
+    else:
+        cells, rows = np.unique(df[id_col].to_numpy(), return_inverse=True)
+        genes, cols = np.unique(df[gene_col].to_numpy(), return_inverse=True)
     X = sp.csr_matrix((df[count_col].to_numpy(), (rows, cols)), shape=(len(cells), len(genes)))
     cell_ids = pd.Index(cells.astype(str))
     own = None
@@ -740,6 +757,8 @@ def cell_table(
     empty_gene_name: str | None = None,
     duplicates: Literal["raise", "sum"] = "raise",
     position_mismatch: Literal["raise", "record"] = "raise",
+    long_index_labels: Sequence[str | Path] | None = None,
+    index_base: int = 1,
 ) -> SpatialData:
     """Read a cell x gene counts table with per-cell centroids.
 
@@ -793,6 +812,12 @@ def cell_table(
         With ``long_format`` and positions in both files: ``"raise"`` (default) refuses positions that disagree;
         ``"record"`` places the cells by the counts file and records the offset (``p50``, ``max``, ``spots``, in the
         positions' unit) in ``uns["spatialdata_io"]["position_offset_px"]`` (HDST CN24: two pixel frames).
+    long_index_labels
+        With ``long_format``: ``(cells file, genes file)`` when the id and gene columns are indices into the first
+        column of these files (a sparse triplet export, e.g. zenodo:6819663 ``matrix.csv`` with ``row`` = gene,
+        ``col`` = cell). Every listed cell is kept, also one without counts. An index outside the labels raises.
+    index_base
+        First index of ``long_index_labels`` (1 for R and MatrixMarket exports, 0 for Python).
     id_separator
         Joins the values of a list of ``cell_id`` columns into one id (default ``"_"``; HDST array ids are
         ``"<x>x<y>"``).
@@ -913,6 +938,8 @@ def cell_table(
             empty_gene_name=empty_gene_name,
             duplicates=duplicates,
             position_mismatch=position_mismatch,
+            index_labels=long_index_labels,
+            index_base=index_base,
         )
     elif name.endswith(".h5ad"):
         genes, var, obs, n_unmatched, x, y, labels = _read_h5ad(

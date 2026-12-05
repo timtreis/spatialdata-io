@@ -1231,3 +1231,48 @@ def test_long_counts_record_a_position_offset_only_when_asked(tmp_path: Path) ->
     assert (
         off["spots"] == 2 and off["max"] == pytest.approx(10.0, abs=1e-3) and off["p50"] == pytest.approx(6.5, abs=1e-3)
     )
+
+
+def _merfish_triplets(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """zenodo:6819663 layout: matrix.csv (row=gene index, col=cell index, val; 1-based), genes.csv, features.csv."""
+    m = tmp_path / "S.matrix.csv"
+    m.write_text("row,col,val\n1,1,2\n2,1,1\n2,3,4\n")
+    g = tmp_path / "S.genes.csv"
+    g.write_text("name\nSORBS2\nNTNG1\n")
+    f = tmp_path / "S.features.csv"
+    f.write_text(
+        "name,global.x,global.y,adjusted.x,adjusted.y\nc1,-10,-20,-5,-10\nc2,-12,-22,-6,-11\nc3,-14,-24,-7,-12\n"
+    )
+    return m, g, f
+
+
+def test_long_counts_by_index_into_label_files_keep_every_listed_cell(tmp_path: Path) -> None:
+    m, g, f = _merfish_triplets(tmp_path)
+    t = cell_table(
+        m,
+        f,
+        unit="um",
+        long_format=("col", "row", "val"),
+        long_index_labels=(f, g),
+        cell_id="name",
+        x="adjusted.x",
+        y="adjusted.y",
+    )["table"]
+    assert t.obs_names.tolist() == ["c1", "c2", "c3"]  # c2 has no counts and is kept
+    assert t.var_names.tolist() == ["SORBS2", "NTNG1"]
+    np.testing.assert_array_equal(_dense(t.X), [[2, 1], [0, 0], [0, 4]])
+    np.testing.assert_allclose(t.obsm["spatial"], [[-5, -10], [-6, -11], [-7, -12]])
+    assert t.obs["global.x"].tolist() == [-10, -12, -14]  # the other frame stays in obs
+
+
+def test_long_counts_by_index_refuse_indices_outside_the_labels(tmp_path: Path) -> None:
+    m, g, f = _merfish_triplets(tmp_path)
+    kw: dict[str, Any] = {
+        "unit": "um",
+        "long_format": ("col", "row", "val"),
+        "cell_id": "name",
+        "x": "adjusted.x",
+        "y": "adjusted.y",
+    }
+    with pytest.raises(ValueError, match="index"):  # read as 0-based, cell 3 points past the 3 cells
+        cell_table(m, f, long_index_labels=(f, g), index_base=0, **kw)
