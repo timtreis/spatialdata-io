@@ -1276,3 +1276,22 @@ def test_long_counts_by_index_refuse_indices_outside_the_labels(tmp_path: Path) 
     }
     with pytest.raises(ValueError, match="index"):  # read as 0-based, cell 3 points past the 3 cells
         cell_table(m, f, long_index_labels=(f, g), index_base=0, **kw)
+
+
+def test_long_index_labels_given_by_name_resolve_next_to_the_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The hub passes kwargs as written; a bare file name must not resolve against the working directory."""
+    m, g, f = _merfish_triplets(tmp_path)
+    monkeypatch.chdir(tmp_path.parent)
+    t = cell_table(
+        m,
+        f,
+        unit="um",
+        long_format=("col", "row", "val"),
+        long_index_labels=(f.name, g.name),
+        cell_id="name",
+        x="adjusted.x",
+        y="adjusted.y",
+    )["table"]
+    assert t.var_names.tolist() == ["SORBS2", "NTNG1"]

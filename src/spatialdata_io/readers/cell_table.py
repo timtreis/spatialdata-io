@@ -561,11 +561,11 @@ def _read_long(
         }
     if index_labels is not None:  # the id and gene columns index the first column of two label files
         cells, genes = (
-            _read_delimited(Path(p), usecols=[0], dtype=str, keep_default_na=False).iloc[:, 0].to_numpy()
-            for p in index_labels
+            _read_delimited(counts.parent / p, usecols=[0], dtype=str, keep_default_na=False).iloc[:, 0].to_numpy()
+            for p in index_labels  # a relative name resolves next to the counts file (an absolute path stays)
         )
         if len(set(cells)) != len(cells):
-            raise ValueError(f"{Path(index_labels[0]).name}: cell names repeat.")
+            raise ValueError(f"{counts.parent / index_labels[0]}: cell names repeat.")
         rows, cols = (pd.to_numeric(df[c]).to_numpy() - index_base for c in (id_col, gene_col))
         for idx, n, c in ((rows, len(cells), id_col), (cols, len(genes), gene_col)):
             if idx.min() < 0 or idx.max() >= n:
@@ -815,7 +815,8 @@ def cell_table(
     long_index_labels
         With ``long_format``: ``(cells file, genes file)`` when the id and gene columns are indices into the first
         column of these files (a sparse triplet export, e.g. zenodo:6819663 ``matrix.csv`` with ``row`` = gene,
-        ``col`` = cell). Every listed cell is kept, also one without counts. An index outside the labels raises.
+        ``col`` = cell). Relative paths resolve next to the counts file. Every listed cell is kept, also one without
+        counts. An index outside the labels raises.
     index_base
         First index of ``long_index_labels`` (1 for R and MatrixMarket exports, 0 for Python).
     id_separator
