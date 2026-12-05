@@ -514,7 +514,8 @@ def _read_long(
     skiprows: int,
     coordinates_columns: Sequence[str] | None,
     sep: str,
-) -> tuple[sp.spmatrix, pd.Index, pd.DataFrame, int]:
+    empty_gene_name: str | None = None,
+) -> tuple[sp.spmatrix, pd.Index, pd.DataFrame, int, dict[str, Any] | None]:
     """Cells x genes from a long table (one row per cell and gene) and the cells' positions.
 
     Positions come from ``coordinates`` (joined by cell id) or else from the ``x``/``y`` columns of the long table,
@@ -525,10 +526,23 @@ def _read_long(
     df = _read_delimited(counts, skiprows, dtype={id_col: str, gene_col: str}, keep_default_na=False, na_values={})
     if missing := [c for c in (id_col, gene_col, count_col) if c not in df.columns]:
         raise ValueError(f"Columns {missing} not found in {counts.name}; available columns: {list(df.columns)[:10]}.")
+    renamed = None
+    if empty_gene_name is not None and (empty := df[gene_col] == "").any():
+        if (df[gene_col] == empty_gene_name).any():
+            raise ValueError(f"{counts.name}: empty_gene_name {empty_gene_name!r} is already a gene.")
+        renamed = {
+            "name": empty_gene_name,
+            "rows": int(empty.sum()),
+            "counts": float(pd.to_numeric(df.loc[empty, count_col]).sum()),
+        }
+        df.loc[empty, gene_col] = empty_gene_name
     for col in (id_col, gene_col):
         if (empty := df[col] == "").any():
             ex = df.loc[empty].head(3).values.tolist()
-            raise ValueError(f"{counts.name}: {int(empty.sum())} rows have an empty {col!r}, for example {ex}.")
+            raise ValueError(
+                f"{counts.name}: {int(empty.sum())} rows have an empty {col!r}, for example {ex}."
+                + (" Set empty_gene_name to keep them under a name." if col == gene_col else "")
+            )
     if (dup := df.duplicated([id_col, gene_col])).any():
         ex = df.loc[dup, [id_col, gene_col]].head(3).values.tolist()
         raise ValueError(f"{counts.name} lists a cell and gene twice, for example {ex}; counts are never summed.")
@@ -554,7 +568,7 @@ def _read_long(
         obs = own.loc[cell_ids]
     else:
         raise ValueError(f"No positions: {counts.name} has no {x!r}/{y!r} columns and no coordinates file was given.")
-    return X, pd.Index(genes.astype(str)), obs, n_unmatched
+    return X, pd.Index(genes.astype(str)), obs, n_unmatched, renamed
 
 
 def _read_split(
@@ -695,6 +709,7 @@ def cell_table(
     coordinates_columns: Sequence[str] | None = None,
     long_format: Sequence[str] | None = None,
     id_separator: str = "_",
+    empty_gene_name: str | None = None,
 ) -> SpatialData:
     """Read a cell x gene counts table with per-cell centroids.
 
@@ -736,6 +751,9 @@ def cell_table(
         ``("bc", "gene", "count")``). A cell and gene listed twice raises; counts are never summed. Positions come
         from ``coordinates`` (then ``cell_id`` names its id column or columns) or from the ``x``/``y`` columns of
         the counts file; when both have them they must agree.
+    empty_gene_name
+        With ``long_format``: the feature name for rows whose gene is empty (e.g. ``"unassigned_gene"``), recorded
+        with their row and count totals in ``uns["spatialdata_io"]["empty_gene"]``. Without it such rows raise.
     id_separator
         Joins the values of a list of ``cell_id`` columns into one id (default ``"_"``; HDST array ids are
         ``"<x>x<y>"``).
@@ -827,6 +845,9 @@ def cell_table(
     labels: dict[str, str] = {}
     genes: pd.DataFrame | sp.spmatrix
     var: pd.DataFrame | None = None
+    renamed: dict[str, Any] | None = None
+    if empty_gene_name is not None and long_format is None:
+        raise ValueError("empty_gene_name only applies with long_format.")
     if layer is not None and not name.endswith(".h5ad"):
         raise ValueError(f"layer={layer!r} only applies to .h5ad input, not {counts.name}.")
     if cell_id is not None and not isinstance(cell_id, str) and (coordinates is None or name.endswith(".h5ad")):
@@ -840,7 +861,7 @@ def cell_table(
     if long_format is not None:
         if name.endswith((".h5ad", ".mtx", ".mtx.gz")):
             raise ValueError(f"long_format needs a delimited counts file, not {counts.name}.")
-        genes, var_names, obs, n_unmatched = _read_long(
+        genes, var_names, obs, n_unmatched, renamed = _read_long(
             counts,
             Path(coordinates) if coordinates is not None else None,
             columns=long_format,
@@ -850,6 +871,7 @@ def cell_table(
             skiprows=skiprows,
             coordinates_columns=coordinates_columns,
             sep=id_separator,
+            empty_gene_name=empty_gene_name,
         )
     elif name.endswith(".h5ad"):
         genes, var, obs, n_unmatched, x, y, labels = _read_h5ad(
@@ -907,6 +929,8 @@ def cell_table(
         feature_types=feature_types,
         feature_units=feature_units,
     )
+    if renamed is not None:
+        sdata.tables["table"].uns["spatialdata_io"]["empty_gene"] = renamed
     meta = sdata.tables["table"].uns["spatialdata_io"]["coordinates"]
     if pixel_size_source is not None:
         meta["pixel_size_source"] = pixel_size_source

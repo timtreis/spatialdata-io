@@ -1148,3 +1148,20 @@ def test_long_counts_keep_na_as_a_name_and_refuse_an_empty_one(tmp_path: Path) -
     ut, _ = _hdst(tmp_path, ["1x1\t1\t1\t\t2", "1x1\t1\t1\tActb\t1"])
     with pytest.raises(ValueError, match="empty 'gene'"):
         cell_table(ut, **kw)
+
+
+def test_long_counts_keep_empty_genes_under_a_stated_name(tmp_path: Path) -> None:
+    ut, _ = _hdst(tmp_path, ["1x1\t1\t1\t\t2", "1x1\t1\t1\tActb\t1", "2x1\t2\t1\t\t3"])
+    kw: dict[str, Any] = {
+        "unit": "px",
+        "pixel_size": 1.0,
+        "long_format": ("bc", "gene", "count"),
+        "x": "spot_px_x",
+        "y": "spot_px_y",
+    }
+    t = cell_table(ut, empty_gene_name="unassigned_gene", **kw)["table"]
+    assert t.var_names.tolist() == ["Actb", "unassigned_gene"]
+    np.testing.assert_array_equal(_dense(t.X), [[1, 2], [0, 3]])  # nothing dropped
+    assert t.uns["spatialdata_io"]["empty_gene"] == {"name": "unassigned_gene", "rows": 2, "counts": 5.0}
+    with pytest.raises(ValueError, match="already a gene"):
+        cell_table(ut, empty_gene_name="Actb", **kw)
