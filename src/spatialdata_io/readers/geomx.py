@@ -42,7 +42,7 @@ _SECTION = re.compile(r"^<(/?)(\w+)>$")
 def geomx(
     dcc: str | Path | Sequence[str | Path] | None = None,
     pkc: str | Path | Sequence[str | Path] | None = None,
-    annotation: str | Path | None = None,
+    annotation: str | Path | pd.DataFrame | None = None,
     *,
     counts: str | Path | None = None,
     layers: Mapping[str, str | Path] | None = None,
@@ -116,7 +116,8 @@ def geomx(
         PKC file(s); required with ``dcc``, optional for a matrix (it then types the targets).
     annotation
         AOI annotation: a GeoMx lab worksheet (``*_LabWorksheet.txt``, read from the line after ``Annotations``),
-        an ``.xlsx`` sheet ``annotation_sheet``, or a delimited table.
+        an ``.xlsx`` sheet ``annotation_sheet``, a delimited table, or a :class:`pandas.DataFrame` (e.g. built from
+        the GEO SOFT). ``"NA"`` or empty text in ``x``/``y`` means the AOI has no position.
     counts
         Raw counts matrix (see above).
     layers
@@ -239,7 +240,11 @@ def geomx(
     if aois_where is not None and not aois_where:
         raise ValueError("`aois_where` needs at least one column.")
     if annotation is not None:
-        ann = _read_annotation(Path(annotation), annotation_sheet, meta)
+        ann = (
+            annotation.copy()
+            if isinstance(annotation, pd.DataFrame)
+            else _read_annotation(Path(annotation), annotation_sheet, meta)
+        )
         keys = None
         if segment_map is not None:
             keys, segments = _map_segments(obs.index, segment_map)
@@ -290,7 +295,12 @@ def geomx(
     located = np.zeros(len(obs), dtype=bool)
     if x is not None and y is not None:
         renamed_map = dict(renamed)
-        xy = obs[[renamed_map.get(x, x), renamed_map.get(y, y)]].to_numpy(dtype=float)
+        # "NA" or empty text (SOFT values of a no-template control) means no position; other text still raises
+        xy = (
+            obs[[renamed_map.get(x, x), renamed_map.get(y, y)]]
+            .replace({"NA": np.nan, "": np.nan})
+            .to_numpy(dtype=float)
+        )
         if area is not None:
             radius = np.sqrt(obs[renamed_map.get(area, area)].to_numpy(dtype=float) / np.pi)
             meta["radius_source"] = f"derived:{area}"

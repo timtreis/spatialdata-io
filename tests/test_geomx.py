@@ -616,3 +616,18 @@ def test_aoi_images_are_one_image_per_aoi_in_its_own_frame(tmp_path: Path) -> No
     assert t.uns["spatialdata_io"]["aoi_images"] == {"a": "aoi_image_a", "b": "aoi_image_b"}
     with pytest.raises(ValueError, match="no AOI"):
         geomx(**_counts_only(tmp_path), aoi_images={"zz": paths["a"]})
+
+
+def test_an_annotation_dataframe_works_like_a_file_and_na_coordinates_mean_none(tmp_path: Path) -> None:
+    """Hub conversion.geomx.annotation_rows: an inline table from the GSM SOFT, values as text, "NA" for a control."""
+    files = _counts_only(tmp_path)
+    ann = pd.DataFrame(
+        {"AOI": ["a", "b"], "slide": ["S1", "S1"], "roi_x": ["122.352", "NA"], "roi_y": ["41.244", "NA"]}
+    )
+    sdata = geomx(counts=files["counts"], annotation=ann, aoi_id="AOI", x="roi_x", y="roi_y", require_spatial=True)
+    pts = sdata.points["aoi_centres"].compute()
+    assert pts["aoi"].tolist() == ["a"] and pts["x"].tolist() == [122.352]
+    assert sdata["table_no_coordinates"].obs_names.tolist() == ["b"]  # kept, not dropped
+    bad = ann.assign(roi_x=["122.352", "left"])
+    with pytest.raises(ValueError):
+        geomx(counts=files["counts"], annotation=bad, aoi_id="AOI", x="roi_x", y="roi_y")
