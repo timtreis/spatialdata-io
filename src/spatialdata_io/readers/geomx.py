@@ -64,6 +64,7 @@ def geomx(
     aois_where: Mapping[str, Any] | None = None,
     coordinate_unit: str | None = None,
     require_spatial: bool = False,
+    aoi_images: Mapping[str, str | Path] | None = None,
 ) -> SpatialData:
     """Read a *GeoMx DSP* (NanoString/Bruker) experiment: one table row per AOI (area of illumination).
 
@@ -146,7 +147,10 @@ def geomx(
     coordinate_unit
         The unit of ``x``/``y`` (and ``area``) as the deposit states it, e.g. ``"µm"``.
     require_spatial
-        Raise when the AOIs have neither an ``image`` nor coordinates (a count-only record).
+        Raise when the AOIs have neither an ``image``/``aoi_images`` nor coordinates (a count-only record).
+    aoi_images
+        AOI id (table row name) to an image of that AOI alone (e.g. GSE186213's ROI crops). Each becomes the image
+        ``aoi_image_<id>`` in its own coordinate system ``aoi_<id>``; no AOI position or size is derived from it.
     aois_where
         Keep only the AOIs whose annotation row has these values, e.g. ``{"Scan name": "slide 2"}`` for one record
         per slide. Values are compared as text. Every table, the shapes and the unmatched annotation rows are cut
@@ -276,6 +280,13 @@ def geomx(
         images["slide_image"], um_per_px = _read_image(Path(image))
         if um_per_px is not None:
             meta["um_per_px"] = um_per_px
+    if aoi_images:
+        if missing := sorted(set(aoi_images) - set(obs.index.astype(str))):
+            raise ValueError(f"aoi_images names no AOI of the table: {missing[:5]}.")
+        names = {aoi: sanitize_name(f"aoi_image_{aoi}") for aoi in aoi_images}
+        for aoi, p in aoi_images.items():
+            images[names[aoi]], _ = _read_image(Path(p), cs=sanitize_name(f"aoi_{aoi}"))
+        meta["aoi_images"] = names
     located = np.zeros(len(obs), dtype=bool)
     if x is not None and y is not None:
         renamed_map = dict(renamed)
@@ -669,7 +680,7 @@ def _writable(df: pd.DataFrame, renamed: list[list[str]]) -> pd.DataFrame:
     return df
 
 
-def _read_image(path: Path) -> tuple[Any, float | None]:
+def _read_image(path: Path, cs: str = "global") -> tuple[Any, float | None]:
     """The slide image (c, y, x) with OME channel names, and its µm per pixel if the OME-XML gives it.
 
     A PNG or JPEG (optionally ``.gz``, e.g. GEO's ``*.png.gz``) is read as RGB with no pixel size.
@@ -683,7 +694,9 @@ def _read_image(path: Path) -> tuple[Any, float | None]:
         Image.MAX_IMAGE_PIXELS = None  # slide overviews exceed PIL's bomb guard
         data = gzip.decompress(path.read_bytes()) if path.name.lower().endswith(".gz") else path.read_bytes()
         rgb = np.asarray(Image.open(io.BytesIO(data)).convert("RGB")).transpose(2, 0, 1)
-        return Image2DModel.parse(rgb, dims=("c", "y", "x"), c_coords=["r", "g", "b"]), None
+        return Image2DModel.parse(
+            rgb, dims=("c", "y", "x"), c_coords=["r", "g", "b"], transformations={cs: Identity()}
+        ), None
     import dask.array as da
     import tifffile
     import zarr
@@ -714,5 +727,5 @@ def _read_image(path: Path) -> tuple[Any, float | None]:
             factor = {"µm": 1.0, "nm": 1e-3, "mm": 1e3}.get(unit)
             um = None if factor is None else float(pixels.physical_size_x) * factor
     transform = Scale([um, um], axes=("x", "y")) if um else Identity()
-    img = Image2DModel.parse(arr, dims=("c", "y", "x"), c_coords=channels, transformations={"global": transform})
+    img = Image2DModel.parse(arr, dims=("c", "y", "x"), c_coords=channels, transformations={cs: transform})
     return img, um

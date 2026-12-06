@@ -597,3 +597,22 @@ def test_require_spatial_refuses_counts_without_image_or_coordinates(tmp_path: P
     with pytest.raises(ValueError, match="neither an image nor coordinates"):
         geomx(**_counts_only(tmp_path), require_spatial=True)
     assert geomx(**_counts_only(tmp_path), x="x", y="y", require_spatial=True)["table"].n_obs == 2
+
+
+def test_aoi_images_are_one_image_per_aoi_in_its_own_frame(tmp_path: Path) -> None:
+    """GSE186213: a PNG crop per ROI and no slide coordinates; one record per slide holds all its crops."""
+    from PIL import Image
+
+    paths = {}
+    for aoi, shape in (("a", (20, 30)), ("b", (10, 12))):
+        Image.fromarray(np.full((*shape, 3), 9, dtype=np.uint8)).save(tmp_path / f"{aoi}.png")
+        paths[aoi] = tmp_path / f"{aoi}.png"
+    sdata = geomx(**_counts_only(tmp_path), aoi_images=paths, require_spatial=True)
+    assert sorted(sdata.images) == ["aoi_image_a", "aoi_image_b"]
+    assert sdata.images["aoi_image_b"].shape == (3, 10, 12)
+    assert list(get_transformation(sdata.images["aoi_image_a"], get_all=True)) == ["aoi_a"]  # its own frame
+    t = sdata["table"]
+    assert t.n_obs == 2 and not sdata.shapes and not sdata.points  # no invented AOI size or position
+    assert t.uns["spatialdata_io"]["aoi_images"] == {"a": "aoi_image_a", "b": "aoi_image_b"}
+    with pytest.raises(ValueError, match="no AOI"):
+        geomx(**_counts_only(tmp_path), aoi_images={"zz": paths["a"]})
