@@ -21,6 +21,7 @@ from spatialdata_io.readers._utils._features import (
     split_by_feature_type,
 )
 from spatialdata_io.readers._utils._utils import _set_observation_unit, _set_reader_metadata
+from spatialdata_io.readers.visium import _apply_barcode_rule
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
@@ -625,6 +626,7 @@ def _read_split(
     skiprows: int,
     coordinates_columns: Sequence[str] | None = None,
     sep: str = "_",
+    barcode_rule: Mapping[str, str] | None = None,
 ) -> tuple[pd.DataFrame | sp.spmatrix, pd.Index, pd.DataFrame, int]:
     coords = _read_coordinates(coordinates, cell_id=cell_id, skiprows=skiprows, columns=coordinates_columns, sep=sep)
     composite = cell_id is not None and not isinstance(cell_id, str)
@@ -636,7 +638,12 @@ def _read_split(
         id_columns=cell_id if composite else None,
         sep=sep,
     )
+    deposited = cell_ids
+    if barcode_rule:
+        cell_ids = _apply_barcode_rule(cell_ids, barcode_rule, counts.name)
     obs, n_unmatched = _join_coordinates(cell_ids, coords, counts.name, coordinates.name)
+    if barcode_rule:
+        obs["barcode_deposited"] = deposited.astype(str).to_numpy()
     return X, var_names, obs, n_unmatched
 
 
@@ -759,6 +766,7 @@ def cell_table(
     position_mismatch: Literal["raise", "record"] = "raise",
     long_index_labels: Sequence[str | Path] | None = None,
     index_base: int = 1,
+    barcode_rule: Mapping[str, str] | None = None,
 ) -> SpatialData:
     """Read a cell x gene counts table with per-cell centroids.
 
@@ -817,6 +825,11 @@ def cell_table(
         column of these files (a sparse triplet export, e.g. zenodo:6819663 ``matrix.csv`` with ``row`` = gene,
         ``col`` = cell). Relative paths resolve next to the counts file. Every listed cell is kept, also one without
         counts. An index outside the labels raises.
+    barcode_rule
+        How the counts barcodes map to a separate ``coordinates`` file's ids when they are spelled differently
+        (e.g. GSE183279's ``AAAC-1`` for ``AAAC``), as in :func:`spatialdata_io.visium`: ``"strip_prefix"`` (a regular
+        expression) and/or ``"suffix_from"``/``"suffix_to"``. Never guessed. The deposited barcodes stay in
+        ``obs["barcode_deposited"]`` and the rule in ``uns["spatialdata_io"]["barcode_rule"]``.
     index_base
         First index of ``long_index_labels`` (1 for R and MatrixMarket exports, 0 for Python).
     id_separator
@@ -923,6 +936,8 @@ def cell_table(
         raise ValueError(
             "metadata_columns only applies to a wide counts file; with coordinates, all its columns go to obs."
         )
+    if barcode_rule and (coordinates is None or long_format is not None or name.endswith(".h5ad")):
+        raise ValueError("barcode_rule needs a separate coordinates file and a wide, mtx counts file.")
     if long_format is not None:
         if name.endswith((".h5ad", ".mtx", ".mtx.gz")):
             raise ValueError(f"long_format needs a delimited counts file, not {counts.name}.")
@@ -962,7 +977,10 @@ def cell_table(
             skiprows=skiprows,
             coordinates_columns=coordinates_columns,
             sep=id_separator,
+            barcode_rule=barcode_rule,
         )
+        if barcode_rule:
+            extra = {**extra, "barcode_rule": dict(barcode_rule)}
     elif name.endswith((".mtx", ".mtx.gz")):
         raise ValueError("A .mtx counts file needs a separate coordinates file.")
     else:

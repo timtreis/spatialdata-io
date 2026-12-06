@@ -367,6 +367,25 @@ def visium(
 _BARCODE_RULE_KEYS = frozenset({"strip_prefix", "suffix_from", "suffix_to"})
 
 
+def _apply_barcode_rule(deposited: pd.Index, rule: Mapping[str, str], what: str) -> pd.Index:
+    """``deposited`` barcodes renamed by the declared ``rule``; raise if it changes none or merges two."""
+    if unknown := set(rule) - _BARCODE_RULE_KEYS:
+        raise ValueError(f"Unknown barcode_rule keys {sorted(unknown)}; expected {sorted(_BARCODE_RULE_KEYS)}.")
+    if ("suffix_from" in rule) != ("suffix_to" in rule):
+        raise ValueError("barcode_rule needs both `suffix_from` and `suffix_to`.")
+    names = deposited.astype(str)
+    if "strip_prefix" in rule:
+        names = names.str.replace(f"^(?:{rule['strip_prefix']})", "", regex=True)
+    if "suffix_from" in rule:
+        sfx = names.str.endswith(rule["suffix_from"])
+        names = names.where(~sfx, names.str[: -len(rule["suffix_from"])] + rule["suffix_to"])
+    if (names == deposited).all():
+        raise ValueError(f"barcode_rule {dict(rule)} changes no barcode of {what} (e.g. {deposited[0]!r}).")
+    if not names.is_unique:
+        raise ValueError(f"barcode_rule {dict(rule)} maps distinct barcodes of {what} to the same name.")
+    return names
+
+
 def _match_barcodes(
     adata: AnnData, positions: pd.Index, rule: Mapping[str, str] | None, min_match: float, what: str
 ) -> dict[str, Any]:
@@ -376,26 +395,10 @@ def _match_barcodes(
     (or a foreign barcode) and its spot has no coordinates.
     """
     rule = dict(rule or {})
-    if unknown := set(rule) - _BARCODE_RULE_KEYS:
-        raise ValueError(f"Unknown barcode_rule keys {sorted(unknown)}; expected {sorted(_BARCODE_RULE_KEYS)}.")
-    if ("suffix_from" in rule) != ("suffix_to" in rule):
-        raise ValueError("barcode_rule needs both `suffix_from` and `suffix_to`.")
     if rule:
         deposited = adata.obs_names.astype(str)
-        names = (
-            deposited.str.replace(f"^(?:{rule['strip_prefix']})", "", regex=True)
-            if "strip_prefix" in rule
-            else deposited
-        )
-        if "suffix_from" in rule:
-            sfx = names.str.endswith(rule["suffix_from"])
-            names = names.where(~sfx, names.str[: -len(rule["suffix_from"])] + rule["suffix_to"])
-        if (names == deposited).all():
-            raise ValueError(f"barcode_rule {rule} changes no barcode of {what} (e.g. {deposited[0]!r}).")
-        if not names.is_unique:
-            raise ValueError(f"barcode_rule {rule} maps distinct barcodes of {what} to the same name.")
+        adata.obs_names = _apply_barcode_rule(deposited, rule, what)
         adata.obs["barcode_deposited"] = deposited.to_numpy()
-        adata.obs_names = names
     matched = adata.obs_names.isin(positions)
     rate = float(matched.mean()) if len(matched) else 1.0
     missing = adata.obs_names[~matched]

@@ -1295,3 +1295,22 @@ def test_long_index_labels_given_by_name_resolve_next_to_the_counts(
         y="adjusted.y",
     )["table"]
     assert t.var_names.tolist() == ["SORBS2", "NTNG1"]
+
+
+def test_barcode_rule_maps_suffixed_counts_barcodes_to_the_coordinates(tmp_path: Path) -> None:
+    """GSE183279: mtx barcodes end in "-1", BeadLocationsForR.csv has none."""
+    mat = np.array([[1, 0, 2], [0, 3, 1]])
+    mtx = _mtx_files(tmp_path, mat)
+    (tmp_path / "barcodes.tsv").write_text("AAAC-1\nTTTG-1\n")
+    coords = tmp_path / "beads.csv"
+    coords.write_text("barcodes,xcoord,ycoord\nTTTG,5,6\nAAAC,1,2\n")
+    kw = {"unit": "um", "x": "xcoord", "y": "ycoord", "cell_id": "barcodes"}
+    with pytest.raises(ValueError, match="no coordinates"):
+        cell_table(mtx, coords, **kw)
+    t = cell_table(mtx, coords, barcode_rule={"suffix_from": "-1", "suffix_to": ""}, **kw)["table"]
+    assert t.obs_names.tolist() == ["AAAC", "TTTG"]
+    assert t.obs["barcode_deposited"].tolist() == ["AAAC-1", "TTTG-1"]
+    np.testing.assert_array_equal(t.obsm["spatial"], [[1, 2], [5, 6]])
+    assert t.uns["spatialdata_io"]["barcode_rule"] == {"suffix_from": "-1", "suffix_to": ""}
+    with pytest.raises(ValueError, match="changes no barcode"):
+        cell_table(mtx, coords, barcode_rule={"suffix_from": "-2", "suffix_to": ""}, **kw)
