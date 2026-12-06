@@ -63,6 +63,7 @@ def geomx(
     segment_map: Mapping[str, str] | None = None,
     aois_where: Mapping[str, Any] | None = None,
     coordinate_unit: str | None = None,
+    require_spatial: bool = False,
 ) -> SpatialData:
     """Read a *GeoMx DSP* (NanoString/Bruker) experiment: one table row per AOI (area of illumination).
 
@@ -99,7 +100,8 @@ def geomx(
           ``"px"`` with ``coordinates_in_image``, else ``"not stated"``. The AOIs are in coordinate
           system ``"global"`` when ``coordinates_in_image``, else in their own system ``"aoi_coordinates"``.
         - ``slide_image``: the ``image`` OME-TIFF, channels named from its OME-XML, in ``"global"``; scaled to µm
-          when the OME-XML gives a physical pixel size (then the AOIs too, if ``coordinates_in_image``).
+          when the OME-XML gives a physical pixel size (then the AOIs too, if ``coordinates_in_image``). A PNG or
+          JPEG is RGB (``r``, ``g``, ``b``) in pixels.
         - ``layers``: each other matrix (e.g. normalised values), as deposited, as a layer of ``table`` when it has
           the same AOIs and features, else as its own table ``table_<name>``. Without ``counts`` or DCCs the table
           has no ``X`` and ``uns["spatialdata_io"]["no_raw_counts"]`` is ``True``; values are never back-computed.
@@ -119,7 +121,7 @@ def geomx(
     layers
         Other matrices by layer name, read like ``counts``.
     image
-        Slide OME-TIFF.
+        Slide OME-TIFF, or a PNG/JPEG (optionally ``.gz``) read as RGB without a pixel size.
     annotation_sheet, matrix_sheet
         Sheet name or index of an ``.xlsx`` annotation and matrix.
     matrix_sep, decimal
@@ -143,6 +145,8 @@ def geomx(
         segment is in ``obs["segment_deposited"]`` and the map in ``uns["spatialdata_io"]["segment_map"]``.
     coordinate_unit
         The unit of ``x``/``y`` (and ``area``) as the deposit states it, e.g. ``"µm"``.
+    require_spatial
+        Raise when the AOIs have neither an ``image`` nor coordinates (a count-only record).
     aois_where
         Keep only the AOIs whose annotation row has these values, e.g. ``{"Scan name": "slide 2"}`` for one record
         per slide. Values are compared as text. Every table, the shapes and the unmatched annotation rows are cut
@@ -306,6 +310,8 @@ def geomx(
             meta["n_no_coordinates"] = n
     else:
         meta["no_coordinates"] = True
+    if require_spatial and not images and not located.any():
+        raise ValueError("The AOIs have neither an image nor coordinates; require_spatial refuses a count-only record.")
 
     main: dict[str, ad.AnnData] = {}
     prot = (target.var["analyte"] == "Protein").to_numpy()
@@ -664,7 +670,20 @@ def _writable(df: pd.DataFrame, renamed: list[list[str]]) -> pd.DataFrame:
 
 
 def _read_image(path: Path) -> tuple[Any, float | None]:
-    """The slide image (c, y, x) with OME channel names, and its µm per pixel if the OME-XML gives it."""
+    """The slide image (c, y, x) with OME channel names, and its µm per pixel if the OME-XML gives it.
+
+    A PNG or JPEG (optionally ``.gz``, e.g. GEO's ``*.png.gz``) is read as RGB with no pixel size.
+    """
+    if path.name.lower().removesuffix(".gz").endswith((".png", ".jpg", ".jpeg")):
+        import gzip
+        import io
+
+        from PIL import Image
+
+        Image.MAX_IMAGE_PIXELS = None  # slide overviews exceed PIL's bomb guard
+        data = gzip.decompress(path.read_bytes()) if path.name.lower().endswith(".gz") else path.read_bytes()
+        rgb = np.asarray(Image.open(io.BytesIO(data)).convert("RGB")).transpose(2, 0, 1)
+        return Image2DModel.parse(rgb, dims=("c", "y", "x"), c_coords=["r", "g", "b"]), None
     import dask.array as da
     import tifffile
     import zarr

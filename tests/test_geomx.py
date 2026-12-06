@@ -567,3 +567,33 @@ def test_aois_without_a_stated_size_are_points(tmp_path: Path) -> None:
     assert list(sdata["table_no_coordinates"].obs_names) == ["S2 | 002"]
     sdata.write(tmp_path / "p.zarr")
     assert len(read_zarr(tmp_path / "p.zarr").points["aoi_centres"]) == 3
+
+
+def _counts_only(tmp_path: Path) -> dict[str, Path]:
+    pd.DataFrame({"AOI": ["a", "b"], "x": [10, 20], "y": [5, 6]}).to_csv(tmp_path / "ann.csv", index=False)
+    pd.DataFrame({"a": [1], "b": [2]}, index=pd.Index(["G"], name="TargetName")).to_csv(tmp_path / "c.csv")
+    return {"counts": tmp_path / "c.csv", "annotation": tmp_path / "ann.csv"}
+
+
+@pytest.mark.parametrize("name", ["roi.png", "roi.png.gz", "roi.jpg"])
+def test_a_png_or_jpeg_image_is_read_as_rgb_without_a_pixel_size(tmp_path: Path, name: str) -> None:
+    import gzip
+    import io
+
+    from PIL import Image
+
+    rgb = np.zeros((32, 48, 3), dtype=np.uint8)
+    rgb[..., 1] = 200
+    buf = io.BytesIO()
+    Image.fromarray(rgb).save(buf, format="PNG" if ".png" in name else "JPEG")
+    (tmp_path / name).write_bytes(gzip.compress(buf.getvalue()) if name.endswith(".gz") else buf.getvalue())
+    sdata = geomx(**_counts_only(tmp_path), image=tmp_path / name)
+    im = sdata.images["slide_image"]
+    assert list(im.coords["c"].values) == ["r", "g", "b"] and im.shape == (3, 32, 48)
+    assert "um_per_px" not in sdata["table"].uns["spatialdata_io"]
+
+
+def test_require_spatial_refuses_counts_without_image_or_coordinates(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="neither an image nor coordinates"):
+        geomx(**_counts_only(tmp_path), require_spatial=True)
+    assert geomx(**_counts_only(tmp_path), x="x", y="y", require_spatial=True)["table"].n_obs == 2
