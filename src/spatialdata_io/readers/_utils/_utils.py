@@ -28,6 +28,31 @@ _RETIRED_PREFIX = "DEPRECATED"
 _ENSEMBL_SPECIES = {"ENSG": "human", "ENSMUSG": "mouse"}
 
 
+def _restore_exact_counts(adata: AnnData, h5: Path) -> None:
+    """Re-read integer counts that scanpy's float32 cannot hold exactly (above 2**24) as float64.
+
+    scanpy reads an int32 ``matrix/data`` as float32 (GSM9226203 P17_AIS: an Antibody Capture count of 78,472,222 became
+    78,472,224). The h5's CSC matrix is rebuilt and its features matched to ``adata.var`` by ``gene_ids``.
+    """
+    import numpy as np
+    from scipy.sparse import csc_matrix
+
+    if adata.X is None or adata.X.dtype != np.float32:
+        return
+    with File(h5, mode="r") as f:
+        if "matrix" not in f:  # Cell Ranger < 3 (one group per genome): scanpy keeps its integer dtype
+            return
+        g = f["matrix"]
+        data = g["data"][:]
+        if data.dtype.kind not in "iu" or not len(data) or np.abs(data).max() <= 2**24:
+            return
+        mat = csc_matrix((data.astype(np.float64), g["indices"][:], g["indptr"][:]), shape=tuple(g["shape"][:]))
+        ids = [i.decode() if isinstance(i, bytes) else str(i) for i in g["features"]["id"][:]]
+    pos = {i: k for k, i in enumerate(ids)}
+    cols = [pos[i] for i in adata.var["gene_ids"].astype(str)]
+    adata.X = mat[cols, :].T.tocsr()  # features x barcodes -> barcodes x adata's features
+
+
 def _read_counts(
     path: str | Path,
     counts_file: str,
@@ -37,6 +62,7 @@ def _read_counts(
     path = Path(path)
     if counts_file.endswith(".h5"):
         adata: AnnData = sc.read_10x_h5(path / counts_file, **kwargs)
+        _restore_exact_counts(adata, path / counts_file)
         with File(path / counts_file, mode="r") as f:
             attrs = dict(f.attrs)
             if library_id is None:
