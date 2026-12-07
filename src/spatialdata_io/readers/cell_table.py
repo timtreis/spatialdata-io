@@ -499,7 +499,12 @@ def _read_coordinates(
     skiprows: int,
     columns: Sequence[str] | None = None,
     sep: str = "_",
+    query: Mapping[str, str] | None = None,
 ) -> pd.DataFrame:
+    if path.name.lower().endswith(".h5ad"):
+        return _h5ad_coordinates(path, query)
+    if query:
+        raise ValueError(f"coordinates_query selects rows of an .h5ad coordinates file, not {path.name}.")
     if columns is not None:  # no header row: every line is a cell, skiprows belongs to the counts file
         ids = [cell_id] if isinstance(cell_id, str) else list(cell_id or columns[:1])
         df = _read_delimited(path, header=None, names=list(columns), dtype=dict.fromkeys(ids, str))
@@ -529,6 +534,32 @@ def _read_coordinates(
     if not df.index.is_unique:
         dup = df.index[df.index.duplicated()].unique()[:5].tolist()
         raise ValueError(f"Found duplicate cell ids in {path.name}, for example {dup}.")
+    return df
+
+
+def _h5ad_coordinates(path: Path, query: Mapping[str, str] | None) -> pd.DataFrame:
+    """``obs`` rows of an h5ad matching ``query`` (``obs[col] == value``), with ``obsm`` positions as columns.
+
+    The positions go to ``obsm_<key>_0`` / ``_1``. GSE329112: one series h5ad holds the positions of every puck's beads.
+    """
+    a = ad.read_h5ad(path, backed="r")
+    obs = cast("Any", a.obs)
+    mask = np.ones(len(obs), dtype=bool)
+    for col, value in (query or {}).items():
+        mask &= obs[col].astype(str).to_numpy() == str(value)
+    if not mask.any():
+        raise ValueError(f"No row of {path.name} matches coordinates_query {dict(query or {})}.")
+    df = obs.loc[mask].copy()
+    for key in _OBSM_COORDINATE_KEYS:
+        if key in a.obsm:
+            xy = np.asarray(a.obsm[key])[mask]
+            df[f"obsm_{key}_0"], df[f"obsm_{key}_1"] = xy[:, 0], xy[:, 1]
+    a.file.close()
+    df.index = pd.Index(df.index.astype(str))
+    if not df.index.is_unique:
+        raise ValueError(
+            f"Found duplicate cell ids in {path.name}, for example {df.index[df.index.duplicated()][:5].tolist()}."
+        )
     return df
 
 
@@ -655,7 +686,25 @@ def _read_split(
     coordinates_columns: Sequence[str] | None = None,
     sep: str = "_",
     barcode_rule: Mapping[str, str] | None = None,
+    coordinates_order: Literal["ids", "counts"] = "ids",
+    allow_missing: bool = False,
 ) -> tuple[pd.DataFrame | sp.spmatrix, pd.Index, pd.DataFrame, int]:
+    if coordinates_order == "counts":  # GSE197353: the depositor states the rows follow the counts' cell order
+        X, var_names, cell_ids = _read_counts(
+            counts, genes_as_rows=genes_as_rows, coord_ids=pd.Index([]), skiprows=skiprows
+        )
+        coords = (
+            _read_delimited(coordinates, header=None, names=list(coordinates_columns))
+            if coordinates_columns is not None
+            else _read_delimited(coordinates)
+        )
+        if len(coords) != len(cell_ids):
+            raise ValueError(
+                f"coordinates_order='counts' joins by row order, but {coordinates.name} has {len(coords)} rows and "
+                f"{counts.name} {len(cell_ids)} cells."
+            )
+        coords.index = cell_ids
+        return X, var_names, coords, 0
     coords = _read_coordinates(coordinates, cell_id=cell_id, skiprows=skiprows, columns=coordinates_columns, sep=sep)
     composite = cell_id is not None and not isinstance(cell_id, str)
     X, var_names, cell_ids = _read_counts(
@@ -669,18 +718,18 @@ def _read_split(
     deposited = cell_ids
     if barcode_rule:
         cell_ids = _apply_barcode_rule(cell_ids, barcode_rule, counts.name)
-    obs, n_unmatched = _join_coordinates(cell_ids, coords, counts.name, coordinates.name)
+    obs, n_unmatched = _join_coordinates(cell_ids, coords, counts.name, coordinates.name, allow_missing)
     if barcode_rule:
         obs["barcode_deposited"] = deposited.astype(str).to_numpy()
     return X, var_names, obs, n_unmatched
 
 
 def _join_coordinates(
-    cell_ids: pd.Index, coords: pd.DataFrame, counts_name: str, coords_name: str
+    cell_ids: pd.Index, coords: pd.DataFrame, counts_name: str, coords_name: str, allow_missing: bool = False
 ) -> tuple[pd.DataFrame, int]:
-    """Reindex ``coords`` to ``cell_ids``; raise if a cell has none, count (and warn on) unused rows."""
+    """Reindex ``coords`` to ``cell_ids``; raise if a cell has none (unless ``allow_missing``), count unused rows."""
     missing = ~cell_ids.isin(coords.index)
-    if missing.any():
+    if missing.any() and not allow_missing:
         examples = cell_ids[missing][:5].tolist()
         raise ValueError(
             f"{int(missing.sum())} cells in {counts_name} have no coordinates in {coords_name}, "
@@ -705,6 +754,9 @@ def _read_h5ad(
     y: str,
     skiprows: int,
     coordinates_columns: Sequence[str] | None = None,
+    coordinates_query: Mapping[str, str] | None = None,
+    barcode_rule: Mapping[str, str] | None = None,
+    allow_missing: bool = False,
 ) -> tuple[sp.spmatrix, pd.DataFrame, pd.DataFrame, int, str, str, dict[str, str]]:
     """Read counts, ``obs`` and a coordinate source from an h5ad file.
 
@@ -742,8 +794,14 @@ def _read_h5ad(
     n_unmatched = 0
     labels: dict[str, str] = {}
     if coordinates is not None:
-        coords = _read_coordinates(coordinates, cell_id=cell_id, skiprows=skiprows, columns=coordinates_columns)
-        joined, n_unmatched = _join_coordinates(obs.index, coords, path.name, coordinates.name)
+        coords = _read_coordinates(
+            coordinates, cell_id=cell_id, skiprows=skiprows, columns=coordinates_columns, query=coordinates_query
+        )
+        if barcode_rule:
+            deposited = obs.index
+            obs.index = _apply_barcode_rule(deposited, barcode_rule, path.name)
+            obs["barcode_deposited"] = deposited.to_numpy()
+        joined, n_unmatched = _join_coordinates(obs.index, coords, path.name, coordinates.name, allow_missing)
         obs = pd.concat([obs.drop(columns=joined.columns.intersection(obs.columns)), joined], axis=1)
     elif (x in obs.columns) != (y in obs.columns):
         raise ValueError(
@@ -795,6 +853,9 @@ def cell_table(
     long_index_labels: Sequence[str | Path] | None = None,
     index_base: int = 1,
     barcode_rule: Mapping[str, str] | None = None,
+    coordinates_order: Literal["ids", "counts"] = "ids",
+    coordinates_query: Mapping[str, str] | None = None,
+    unpositioned: Literal["raise", "table"] = "raise",
 ) -> SpatialData:
     """Read a cell x gene counts table with per-cell centroids.
 
@@ -858,6 +919,16 @@ def cell_table(
         (e.g. GSE183279's ``AAAC-1`` for ``AAAC``), as in :func:`spatialdata_io.visium`: ``"strip_prefix"`` (a regular
         expression) and/or ``"suffix_from"``/``"suffix_to"``. Never guessed. The deposited barcodes stay in
         ``obs["barcode_deposited"]`` and the rule in ``uns["spatialdata_io"]["barcode_rule"]``.
+    coordinates_order
+        ``"counts"`` joins the coordinates file's rows to the counts' cells by order, for deposits that state it and
+        give no ids (GSE197353: "rows are in the order as XXX.digital_expression.txt.gz"). Raises unless the row and
+        cell numbers are equal; needs ``genes_as_rows``.
+    coordinates_query
+        For an ``.h5ad`` coordinates file (``obs`` plus ``obsm`` positions as ``obsm_<key>_0``/``_1``): keep the rows
+        with ``obs[col] == value``, e.g. one puck of a series file.
+    unpositioned
+        ``"table"`` keeps the cells the coordinates file has no position for in an unannotated
+        ``"table_without_position"`` instead of raising; ``uns["spatialdata_io"]["without_position"]`` counts them.
     index_base
         First index of ``long_index_labels`` (1 for R and MatrixMarket exports, 0 for Python).
     id_separator
@@ -964,8 +1035,16 @@ def cell_table(
         raise ValueError(
             "metadata_columns only applies to a wide counts file; with coordinates, all its columns go to obs."
         )
-    if barcode_rule and (coordinates is None or long_format is not None or name.endswith(".h5ad")):
-        raise ValueError("barcode_rule needs a separate coordinates file and a wide, mtx counts file.")
+    if barcode_rule and (coordinates is None or long_format is not None):
+        raise ValueError("barcode_rule needs a separate coordinates file and a wide, mtx or h5ad counts file.")
+    if (coordinates_order != "ids" or unpositioned != "raise") and (coordinates is None or long_format is not None):
+        raise ValueError("coordinates_order and unpositioned need a separate coordinates file (not long_format).")
+    if coordinates_order == "counts" and (genes_as_rows is None or barcode_rule or name.endswith(".h5ad")):
+        raise ValueError(
+            "coordinates_order='counts' needs a delimited or mtx counts file, genes_as_rows stated, no barcode_rule."
+        )
+    if coordinates_query and not str(coordinates).lower().endswith(".h5ad"):
+        raise ValueError("coordinates_query selects rows of an .h5ad coordinates file.")
     if long_format is not None:
         if name.endswith((".h5ad", ".mtx", ".mtx.gz")):
             raise ValueError(f"long_format needs a delimited counts file, not {counts.name}.")
@@ -995,7 +1074,12 @@ def cell_table(
             y=y,
             skiprows=skiprows,
             coordinates_columns=coordinates_columns,
+            coordinates_query=coordinates_query,
+            barcode_rule=barcode_rule,
+            allow_missing=unpositioned == "table",
         )
+        if barcode_rule:
+            extra = {**extra, "barcode_rule": dict(barcode_rule)}
     elif coordinates is not None:
         genes, var_names, obs, n_unmatched = _read_split(
             counts,
@@ -1006,7 +1090,11 @@ def cell_table(
             coordinates_columns=coordinates_columns,
             sep=id_separator,
             barcode_rule=barcode_rule,
+            coordinates_order=coordinates_order,
+            allow_missing=unpositioned == "table",
         )
+        if coordinates_order != "ids":
+            extra = {**extra, "coordinates_order": coordinates_order}
         if barcode_rule:
             extra = {**extra, "barcode_rule": dict(barcode_rule)}
     elif name.endswith((".mtx", ".mtx.gz")):
@@ -1024,6 +1112,15 @@ def cell_table(
         )
     if var is not None:
         var_names = var.index
+    held = None
+    if unpositioned == "table":  # GSE329112: beads the deposit gives no position, kept apart (never-drop)
+        miss = (obs[x].isna() | obs[y].isna()).to_numpy()
+        held = _cells_without_position(genes, var if var is not None else pd.DataFrame(index=var_names), obs, miss)
+        keep = np.flatnonzero(~miss)
+        genes = genes.iloc[keep] if isinstance(genes, pd.DataFrame) else sp.csr_matrix(genes)[keep]
+        obs = obs.iloc[keep]
+        name_held = "table_without_position" if held is not None else None
+        extra = {**extra, "without_position": {"table": name_held, "n_cells": int(miss.sum())}}
     logger.info(f"Read {len(obs)} cells x {len(var_names)} columns from {counts.name}.")
     sdata = _build(
         genes,
@@ -1045,12 +1142,25 @@ def cell_table(
         feature_units=feature_units,
     )
     sdata.tables["table"].uns["spatialdata_io"].update(extra)
+    if held is not None:
+        sdata.tables["table_without_position"] = TableModel.parse(held)
     meta = sdata.tables["table"].uns["spatialdata_io"]["coordinates"]
     if pixel_size_source is not None:
         meta["pixel_size_source"] = pixel_size_source
     if spacing_um is not None:
         meta["spacing_check"] = _spacing_check(sdata, _transformation(unit, pixel_size)[1], spacing_um)
     return sdata
+
+
+def _cells_without_position(
+    genes: pd.DataFrame | sp.spmatrix, var: pd.DataFrame, obs: pd.DataFrame, miss: np.ndarray
+) -> ad.AnnData | None:
+    """The rows of ``genes`` / ``obs`` flagged in ``miss`` as an unannotated table, or None when there are none."""
+    if not miss.any():
+        return None
+    rows = np.flatnonzero(miss)
+    X = sp.csr_matrix(genes.to_numpy()[rows] if isinstance(genes, pd.DataFrame) else sp.csr_matrix(genes)[rows])
+    return ad.AnnData(X, obs=obs.iloc[rows].copy(), var=var.copy())
 
 
 def _spacing_check(sdata: SpatialData, um_per_unit: float, window: tuple[float, float]) -> dict[str, Any]:

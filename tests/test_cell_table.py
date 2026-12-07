@@ -1348,3 +1348,53 @@ def test_a_row_cut_short_in_a_chunked_read_raises(tmp_path: Path) -> None:
     beads.write_text("barcode,x,y\nAAAC,1,1\nCCCG,2,2\nGGGT,3,3\n")
     with pytest.raises(ValueError, match="missing"):
         cell_table(dge, beads, unit="um", genes_as_rows=True, cell_id="barcode", x="x", y="y")
+
+
+def _order_files(tmp_path: Path, n_rows: int) -> tuple[Path, Path]:
+    dge = tmp_path / "puck.digital_expression.txt"
+    dge.write_text("GENE\tAAAC\tCCCG\tGGGT\nActb\t1\t0\t4\nGapdh\t0\t2\t3\n")
+    loc = tmp_path / "puck_matched_bead_locations.txt"
+    loc.write_text("".join(f"{i % 2}\t{10.0 * i}\t{20.0 * i}\n" for i in range(n_rows)))
+    return dge, loc
+
+
+def test_coordinates_joined_by_row_order_as_the_depositor_states(tmp_path: Path) -> None:
+    """GSE197353: bead locations carry no barcode; GEO: 'rows are in the order as XXX.digital_expression.txt.gz'."""
+    dge, loc = _order_files(tmp_path, 3)
+    kw = {"unit": "um", "genes_as_rows": True, "coordinates_columns": ["flag", "x", "y"], "x": "x", "y": "y"}
+    t = cell_table(dge, loc, coordinates_order="counts", **kw).tables["table"]
+    assert t.obs_names.tolist() == ["AAAC", "CCCG", "GGGT"]
+    np.testing.assert_array_equal(t.obsm["spatial"], [[0, 0], [10, 20], [20, 40]])
+    assert t.obs["flag"].tolist() == [0, 1, 0]
+    assert t.uns["spatialdata_io"]["coordinates_order"] == "counts"
+    with pytest.raises(ValueError, match="row order"):
+        cell_table(*_order_files(tmp_path, 4), coordinates_order="counts", **kw)
+
+
+def test_positions_from_a_series_h5ad_and_beads_without_one_kept_apart(tmp_path: Path) -> None:
+    """GSE329112: GSM h5ad counts; positions only in the series h5ad (obsm X_spatial, QC-passed beads of all pucks)."""
+    gsm = ad.AnnData(sp.csr_matrix(np.array([[1, 0], [0, 2], [3, 3]])), obs=pd.DataFrame(index=["A-1", "B-1", "C-1"]))
+    gsm.var_names = ["Actb", "Gapdh"]
+    gsm.write_h5ad(tmp_path / "GSM1_Puck_1.h5ad")
+    ser = ad.AnnData(
+        sp.csr_matrix((3, 2)),
+        obs=pd.DataFrame({"puck": pd.Categorical(["Puck_1", "Puck_1", "Puck_2"])}, index=["A-1-0", "C-1-0", "A-1-1"]),
+    )
+    ser.obsm["X_spatial"] = np.array([[1.0, 2.0], [5.0, 6.0], [9.0, 9.0]])
+    ser.write_h5ad(tmp_path / "series.h5ad")
+    sdata = cell_table(
+        tmp_path / "GSM1_Puck_1.h5ad",
+        tmp_path / "series.h5ad",
+        unit="um",
+        x="obsm_X_spatial_0",
+        y="obsm_X_spatial_1",
+        coordinates_query={"puck": "Puck_1"},
+        barcode_rule={"suffix_from": "-1", "suffix_to": "-1-0"},
+        unpositioned="table",
+    )
+    t, held = sdata.tables["table"], sdata.tables["table_without_position"]
+    assert t.obs["barcode_deposited"].tolist() == ["A-1", "C-1"]
+    np.testing.assert_array_equal(t.obsm["spatial"], [[1, 2], [5, 6]])
+    assert held.obs["barcode_deposited"].tolist() == ["B-1"] and _dense(held.X).tolist() == [[0, 2]]
+    assert _dense(t.X).sum() + _dense(held.X).sum() == 9  # every count kept
+    assert t.uns["spatialdata_io"]["without_position"] == {"table": "table_without_position", "n_cells": 1}
