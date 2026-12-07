@@ -525,29 +525,40 @@ def _read_csv_str_index(path: Path) -> pd.DataFrame:
 _TX_CHUNK_ROWS = 5_000_000
 
 
-def _counts_from_transcripts(transcript_path: Path, cells: pd.Index) -> pd.DataFrame:
+def _counts_from_transcripts(transcript_path: Path, cells: pd.Index) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Cells x genes counts from the ``cell_id`` of each transcript, for deposits without a cell_by_gene file.
 
-    The transcripts are read in chunks; unassigned ones (``cell_id`` -1) are dropped, and metadata cells without
-    transcripts get an all-zero row. Transcripts of cells missing from the metadata are dropped with a warning.
+    The transcripts are read in chunks; unassigned ones are not counted: ``cell_id`` -1, or 0 when 0 is not a metadata
+    cell (MERSCOPE software 234b, GSE325861; Vizgen ids are long EntityIDs). Metadata cells without transcripts get an
+    all-zero row; transcripts of other cells missing from the metadata are dropped with a warning. Returns the counts and
+    ``{"cell_id", "n_unassigned", "n_assigned", "n_total"}`` for ``uns``.
     """
     _check_not_truncated(transcript_path)
+    zero_is_cell = "0" in set(cells.astype(str))
     counts: pd.Series | None = None
     n_total = 0
+    n_by_code = {"-1": 0, "0": 0}
     reader = pd.read_csv(
         transcript_path, usecols=["cell_id", "gene"], dtype={"cell_id": str, "gene": str}, chunksize=_TX_CHUNK_ROWS
     )
+    codes = ("-1",) if zero_is_cell else ("-1", "0")
     for chunk in reader:
         n_total += len(chunk)
-        chunk_counts = chunk[chunk["cell_id"] != "-1"].value_counts(["cell_id", "gene"])
+        for code in codes:
+            n_by_code[code] += int((chunk["cell_id"] == code).sum())
+        chunk_counts = chunk[~chunk["cell_id"].isin(codes)].value_counts(["cell_id", "gene"])
         counts = chunk_counts if counts is None else counts.add(chunk_counts, fill_value=0)
     if counts is None or counts.empty:
-        raise ValueError(f"No transcript of {transcript_path.name} is assigned to a cell (all cell_id -1).")
+        raise ValueError(f"No transcript of {transcript_path.name} is assigned to a cell (all cell_id {codes}).")
     data = counts.astype(np.int64).unstack(fill_value=0)
     n_cell = int(counts.sum())
+    if n_by_code["-1"] and n_by_code["0"]:
+        raise ValueError(f"{transcript_path.name} marks unassigned transcripts both as cell_id -1 and 0.")
+    code = "0" if n_by_code["0"] else "-1"
+    info = {"cell_id": code, "n_unassigned": n_by_code[code], "n_assigned": n_cell, "n_total": n_total}
     logger.info(
         f"Built the counts from {transcript_path.name}: {n_cell:,} of {n_total:,} transcripts are assigned to a cell "
-        f"({n_total - n_cell:,} unassigned, cell_id -1)."
+        f"({n_by_code[code]:,} unassigned, cell_id {code})."
     )
     if len(extra := data.index.difference(cells)):
         logger.warning(
@@ -555,7 +566,7 @@ def _counts_from_transcripts(transcript_path: Path, cells: pd.Index) -> pd.DataF
         )
     data = data.reindex(index=cells, fill_value=0)
     data.columns.name = None
-    return data
+    return data, info
 
 
 def _get_table(
@@ -569,12 +580,13 @@ def _get_table(
     controls: Literal["keep", "drop"] = "keep",
 ) -> anndata.AnnData:
     obs = _read_csv_str_index(obs_path)
+    tx_info = None
     if count_path.exists() or transcript_path is None:
         data = _read_csv_str_index(count_path)
         _check_not_truncated(count_path, f"{len(data):,} rows vs {len(obs):,} cells in {obs_path.name}, ")
     else:
         # GSE327192: no cell_by_gene, but every transcript carries the cell it was assigned to.
-        data = _counts_from_transcripts(transcript_path, obs.index)
+        data, tx_info = _counts_from_transcripts(transcript_path, obs.index)
     # cell_metadata may list the cells in another order than cell_by_gene (GEO re-exports): align by id.
     missing = data.index.difference(obs.index)
     if len(missing) and (bare := _strip_uniform_prefix(data.index)) is not None and bare.isin(obs.index).all():
@@ -608,4 +620,6 @@ def _get_table(
         region=region,
         instance_key=MerscopeKeys.METADATA_CELL_KEY.value,
     )
+    if tx_info is not None:
+        table.uns.setdefault("spatialdata_io", {})["unassigned_transcripts"] = tx_info
     return table

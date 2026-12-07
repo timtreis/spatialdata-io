@@ -540,3 +540,17 @@ def test_a_second_column_under_a_taken_name_is_lost(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match=r"\['x'\] are not in the stored points"):
         _check_columns_kept(["global_x", "x", "gene"], points, renamed={"global_x": "x"})
     _check_columns_kept(["global_x", "gene"], points, renamed={"global_x": "x"})
+
+
+@pytest.mark.parametrize("code", [0, -1])
+def test_cell_id_0_or_minus_1_is_unassigned_and_recorded(tmp_path: Path, code: int) -> None:
+    """GSE325861 (MERSCOPE software 234b) writes cell_id 0 for transcripts outside every cell; newer VPT writes -1."""
+    region = _write_dataset(tmp_path, with_images_transform=False)
+    (region / "cell_by_gene.csv").unlink()
+    tx = pd.read_csv(region / "detected_transcripts.csv", index_col=0)
+    tx["cell_id"] = [CELL_IDS[i % 2] for i in range(len(tx) - 2)] + [code, code]
+    tx.to_csv(region / "detected_transcripts.csv")
+    table = merscope(region, mosaic_images=False, cells_boundaries=False, transcripts=False)["table"]
+    assert table.X.sum() == len(tx) - 2
+    u = table.uns["spatialdata_io"]["unassigned_transcripts"]
+    assert u == {"cell_id": str(code), "n_unassigned": 2, "n_assigned": len(tx) - 2, "n_total": len(tx)}
