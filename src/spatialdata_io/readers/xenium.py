@@ -446,19 +446,17 @@ def xenium(
         # a run without nucleus segmentation ships an empty nucleus boundary file (header-less CSV, 0-row parquet)
         warnings.warn("The nucleus boundary file is empty: no nucleus layer is read.", UserWarning, stacklevel=2)
         nucleus_boundaries = nucleus_labels = False
+    cell_im = nucleus_im = None
     if cells_zarr_ctx is not None:
         cell_im = cells_zarr_ctx.cell_indices_mapping
         nucleus_im = cells_zarr_ctx.nucleus_indices_mapping
-    else:
-        cell_im = (
-            _boundary_indices_mapping(path, XeniumKeys.CELL_BOUNDARIES_FILE, XeniumKeys.CELL_BOUNDARIES_FILE_CSV)
-            if (cells_boundaries or cells_labels)
-            else None
-        )
-        nucleus_im = (
-            _boundary_indices_mapping(path, XeniumKeys.NUCLEUS_BOUNDARIES_FILE, XeniumKeys.NUCLEUS_BOUNDARIES_FILE_CSV)
-            if (nucleus_boundaries or nucleus_labels)
-            else None
+    # without a parsed XOA version the zarr gives no cell ids (GSM9945420, sddb_fpkou2xyxf): the boundary file's
+    # label_id maps the same, else the polygons would be keyed by label_id instead of cell_id
+    if cell_im is None and (cells_zarr_ctx is None or version is None) and (cells_boundaries or cells_labels):
+        cell_im = _boundary_indices_mapping(path, XeniumKeys.CELL_BOUNDARIES_FILE, XeniumKeys.CELL_BOUNDARIES_FILE_CSV)
+    if nucleus_im is None and (cells_zarr_ctx is None or version is None) and (nucleus_boundaries or nucleus_labels):
+        nucleus_im = _boundary_indices_mapping(
+            path, XeniumKeys.NUCLEUS_BOUNDARIES_FILE, XeniumKeys.NUCLEUS_BOUNDARIES_FILE_CSV
         )
 
     # --- table (required when cells_as_circles or boundaries are requested) ---

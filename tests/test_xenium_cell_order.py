@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import scipy.sparse as sp
+import zarr
 from spatialdata import read_zarr
 
 from spatialdata_io import xenium
@@ -236,3 +237,16 @@ def test_an_invalid_ring_is_kept_as_deposited_and_named(tmp_path: Path) -> None:
     sdata = xenium(tmp_path, **OFF)
     assert list(sdata.shapes["cell_boundaries"].geometry.loc[ids[10]].exterior.coords) == bow
     assert _joined(sdata)["cell_boundaries"] == {"n": 1, "ids": ["11"], "invalid": ["11"]}
+
+
+def test_boundaries_keep_cell_ids_when_the_xoa_version_is_unparsed(tmp_path: Path) -> None:
+    """GSM9945420 (sddb_fpkou2xyxf): cells.zarr.zip present, experiment.xenium without a parsable version."""
+    ids = _ids(N)
+    _bundle(tmp_path, ids, ids)
+    spec = json.loads((tmp_path / "experiment.xenium").read_text())
+    (tmp_path / "experiment.xenium").write_text(json.dumps(spec | {"analysis_sw_version": "unknown"}))
+    store = zarr.storage.ZipStore(tmp_path / "cells.zarr.zip", mode="w")
+    zarr.open_group(store, mode="w").create_group("polygon_sets")
+    store.close()
+    got = xenium(tmp_path, **OFF).shapes["cell_boundaries"]
+    assert list(got.index) == list(ids)
