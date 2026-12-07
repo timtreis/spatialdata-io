@@ -1314,3 +1314,37 @@ def test_barcode_rule_maps_suffixed_counts_barcodes_to_the_coordinates(tmp_path:
     assert t.uns["spatialdata_io"]["barcode_rule"] == {"suffix_from": "-1", "suffix_to": ""}
     with pytest.raises(ValueError, match="changes no barcode"):
         cell_table(mtx, coords, barcode_rule={"suffix_from": "-2", "suffix_to": ""}, **kw)
+
+
+@pytest.mark.parametrize("genes_as_rows", [True, False])
+def test_a_stated_orientation_reads_the_counts_in_row_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, genes_as_rows: bool
+) -> None:
+    """GSE283159: a 200,000-bead DGE is ~40 GB dense, so a stated orientation reads it in row chunks into sparse."""
+    from spatialdata_io.readers import cell_table as mod
+
+    monkeypatch.setattr(mod, "_COUNT_CHUNK_ROWS", 1)  # every row its own chunk
+    calls = []
+    chunked = mod._read_counts_chunked
+    monkeypatch.setattr(mod, "_read_counts_chunked", lambda *a: calls.append(a) or chunked(*a))
+    dge, beads = _dropseq(tmp_path, 0)
+    if not genes_as_rows:
+        df = pd.read_csv(dge, sep="\t", index_col=0).T
+        df.index.name = "GENE"
+        dge = tmp_path / "cells_x_genes.txt"
+        df.to_csv(dge, sep="\t")
+    kw = {"unit": "um", "coordinates_columns": ["barcode", "x", "y"], "x": "x", "y": "y"}
+    t = cell_table(dge, beads, genes_as_rows=genes_as_rows, **kw).tables["table"]
+    assert len(calls) == 1
+    assert t.obs_names.tolist() == ["AAAC", "CCCG", "GGGT"] and t.var_names.tolist() == ["Actb", "Gapdh"]
+    np.testing.assert_array_equal(_dense(t.X), [[1, 0], [0, 2], [4, 3]])
+
+
+def test_a_row_cut_short_in_a_chunked_read_raises(tmp_path: Path) -> None:
+    """GSE190094: a counts file whose last row stops mid-row (missing values) is refused, never padded."""
+    dge = tmp_path / "dge.csv"
+    dge.write_text("GENE,AAAC,CCCG,GGGT\nActb,1,0,4\nGapdh,0,2\n")
+    beads = tmp_path / "beads.csv"
+    beads.write_text("barcode,x,y\nAAAC,1,1\nCCCG,2,2\nGGGT,3,3\n")
+    with pytest.raises(ValueError, match="missing"):
+        cell_table(dge, beads, unit="um", genes_as_rows=True, cell_id="barcode", x="x", y="y")

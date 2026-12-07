@@ -439,6 +439,8 @@ def _read_counts(
             )
         return (mat.T.tocsr(), feats, barcodes) if genes_as_rows else (mat, feats, barcodes)
 
+    if id_columns is None and genes_as_rows is not None:
+        return _read_counts_chunked(path, skiprows, genes_as_rows)
     if id_columns is not None:  # a separate counts file keyed by several columns, e.g. CosMx exprMat (fov, cell_ID)
         df = _composite_index(
             _read_delimited(path, skiprows, dtype=dict.fromkeys(id_columns, str)), id_columns, path.name, sep
@@ -453,6 +455,32 @@ def _read_counts(
     if rows_are_genes:
         df = df.T
     return df, pd.Index(df.columns), pd.Index(df.index)
+
+
+_COUNT_CHUNK_ROWS = 500
+
+
+def _read_counts_chunked(path: Path, skiprows: int, genes_as_rows: bool) -> tuple[sp.csr_matrix, pd.Index, pd.Index]:
+    """A delimited counts file of stated orientation, read in row chunks into sparse: cells x genes, genes, cell ids.
+
+    A 200,000-bead DGE (GSE283159) is ~40 GB dense. A missing value (a row cut short, GSE190094) or a non-numeric
+    column raises.
+    """
+    ids, blocks, cols = [], [], None
+    for chunk in _read_delimited(path, skiprows, dtype={0: str}, index_col=0, chunksize=_COUNT_CHUNK_ROWS):
+        if chunk.isna().to_numpy().any():
+            raise ValueError(
+                f"{path.name}: rows {list(chunk.index[chunk.isna().any(axis=1)][:3])} have missing values."
+            )
+        if not all(pd.api.types.is_numeric_dtype(d) for d in chunk.dtypes):
+            raise ValueError(f"{path.name}: non-numeric count columns near rows {list(chunk.index[:3])}.")
+        ids.append(chunk.index.astype(str))
+        blocks.append(sp.csr_matrix(chunk.to_numpy()))
+        cols = chunk.columns.astype(str)
+    if cols is None:
+        raise ValueError(f"{path.name} has no data rows.")
+    mat, rows = sp.vstack(blocks).tocsr(), pd.Index(np.concatenate(ids))
+    return (mat.T.tocsr(), rows, pd.Index(cols)) if genes_as_rows else (mat, pd.Index(cols), rows)
 
 
 def _composite_index(df: pd.DataFrame, columns: Sequence[str], name: str, sep: str = "_") -> pd.DataFrame:
