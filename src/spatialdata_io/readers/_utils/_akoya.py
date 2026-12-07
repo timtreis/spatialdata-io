@@ -53,6 +53,7 @@ __all__ = [
 IMAGE_EXTENSION = re.compile(r"(?:\.er)?\.(?:qptiff|ome\.tiff?|tiff?)$", re.IGNORECASE)
 # `reg001`, `exp_reg001` or `1_reg001`, but not `Treg2` or `coreg1`
 _REGION = re.compile(r"(?<![A-Za-z])reg(\d+)", re.IGNORECASE)
+_BARE_REGION = re.compile(r"reg\d+", re.IGNORECASE)
 
 
 def region_id(name: str) -> str | None:
@@ -226,6 +227,8 @@ def select_regions(available: Sequence[str], regions: str | Sequence[str] | None
     regions = normalize_regions(regions)
     if regions is None:
         return list(available)
+    # a CODEX region asked for as written in a file name or metadata (``reg1``) is the canonical ``reg001``
+    regions = [region_id(r) if r not in available and _BARE_REGION.fullmatch(r) else r for r in regions]
     unknown = [region for region in regions if region not in available]
     if unknown:
         raise ValueError(f"Unknown region(s) {unknown}. Available regions: {list(available)}.")

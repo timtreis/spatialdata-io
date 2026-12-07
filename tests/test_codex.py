@@ -467,3 +467,13 @@ def test_codex_ome_pixel_size_xy_differ_warns(tmp_path: Path) -> None:
     with pytest.warns(UserWarning, match="differs in x"):
         region = _codex(tmp_path).attrs["akoya"]["regions"]["reg001"]
     assert region["raw"]["pixel_size_xy_um"] == [0.5, 0.6] and region["pixel_size_um"] == 0.5
+
+
+def test_a_requested_region_matches_its_canonical_id() -> None:
+    """HuBMAP 'reg1' (source metadata) selects the region io names reg001 after reg1_stitched_*.ome.tif."""
+    from spatialdata_io.readers._utils._akoya import select_regions
+
+    assert select_regions(["reg001", "reg002"], "reg1") == ["reg001"]
+    assert select_regions(["reg001", "Slide_1"], ["Slide 1", "reg001"]) == ["Slide_1", "reg001"]
+    with pytest.raises(ValueError, match="Unknown region"):
+        select_regions(["reg001"], "reg3")
