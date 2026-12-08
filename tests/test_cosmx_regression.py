@@ -2404,6 +2404,38 @@ def test_tx_csv_with_sorted_high_cardinality_column_streams_to_parquet(tmp_path:
     assert table.num_rows == 400 and table.column("cell").to_pylist()[-1] == "c_1_1_399"
 
 
+def _tx_with_a_malformed_number(path: Path, n: int = 400) -> None:
+    # sddb_w5bcqjndet: Bruker's Run5642_S3_Quarter_tx_file.csv line 29,518,023 holds "-6384.2.499666667"
+    rows = [f"1,{i},c_1_1_{i},{i}.5,2.0,1.0,2.0,1,G{i % 7},None" for i in range(n)]
+    rows[300] = "1,300,c_1_1_300,-6384.2.499666667,2.0,1.0,2.0,1,G6,None"
+    path.write_text("fov,cell_ID,cell,x_local_px,y_local_px,x_global_px,y_global_px,z,target,CellComp\n" + "\n".join(rows) + "\n")
+
+
+@pytest.mark.parametrize("big", [False, True])
+def test_an_unparseable_number_is_nan_with_its_row_kept_and_recorded(tmp_path: Path, big: bool) -> None:
+    import pyarrow.parquet as pq
+
+    from spatialdata_io.readers.cosmx._io import UNPARSEABLE_SUFFIX, _parquet_cache_for_tx, _read_transcripts_csv
+
+    src = tmp_path / "x_tx_file.csv"
+    _tx_with_a_malformed_number(src)
+    if big:
+        df = pq.read_table(_parquet_cache_for_tx(src, None)).to_pandas()
+        defects = json.loads(src.with_suffix(UNPARSEABLE_SUFFIX).read_text())
+    else:
+        df = _read_transcripts_csv(src, None)
+        defects = df.attrs["unparseable"]
+    assert len(df) == 400 and np.isnan(df["x_local_px"].iloc[300]) and df["x_local_px"].iloc[299] == 299.5
+    assert defects == [
+        {
+            "line": 302,
+            "column": "x_local_px",
+            "value": "-6384.2.499666667",
+            "row": "1,300,c_1_1_300,-6384.2.499666667,2.0,1.0,2.0,1,G6,None",
+        }
+    ]
+
+
 def test_failed_tx_conversion_leaves_no_parquet_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from spatialdata_io.readers.cosmx import _io
 

@@ -60,6 +60,7 @@ from ._discovery import (
 from ._io import (
     COSMX_FOV_SIZE_PX,
     COSMX_PIXEL_SIZE,
+    UNPARSEABLE_SUFFIX,
     NoFovCoordinatesError,
     _default_image_kwargs,
     _find_matching_fov_file,
@@ -631,7 +632,7 @@ class CosMxDatasetReader:
         return df
 
     def _finalize_transcripts(
-        self, frame: Any, name: str, coord_map: dict[str, str], src: Path, header: list[str]
+        self, frame: Any, name: str, coord_map: dict[str, str], src: Path, header: list[str], unparseable=()
     ) -> dict[str, PointsModel]:
         """Parse a placed transcripts frame into a PointsModel at the global origin.
 
@@ -654,11 +655,20 @@ class CosMxDatasetReader:
         _check_columns_kept(header, points, renamed=renamed, file=src.name)
         if renamed:
             points.attrs["cosmx_columns_renamed"] = {v: k for k, v in renamed.items()}  # persisted by _assemble_sdata
+        if unparseable:
+            logger.warning(
+                "[transcripts] %s: %d numeric cells could not be parsed (e.g. line %d, %s=%r); stored as NaN, rows kept, "
+                "recorded in sdata.attrs['cosmx']['transcript_unparseable_values']",
+                src.name, len(unparseable), unparseable[0]["line"], unparseable[0]["column"], unparseable[0]["value"],
+            )
+            points.attrs["cosmx_unparseable"] = {"file": src.name, "cells": list(unparseable)}  # see _assemble_sdata
         return {name: points}
 
     def _read_transcripts_parquet(self, src: Path) -> dict[str, PointsModel]:
         """Read large transcripts via Parquet cache + Dask."""
         pq_file = _parquet_cache_for_tx(src, self.dataset.dataset_id, n_workers=self.n_workers)
+        sidecar = pq_file.with_suffix(UNPARSEABLE_SUFFIX)
+        unparseable = json.loads(sidecar.read_text()) if sidecar.exists() else []
         logger.info("[transcripts] Reading from Parquet cache...")
         df = dd.read_parquet(pq_file, engine="pyarrow")
         header = _transcript_header(list(df.columns), src)
@@ -686,12 +696,13 @@ class CosMxDatasetReader:
                 ox, oy = self._ensure_origin()
                 df = df.assign(x=df["x_global_px"] - ox, y=df["y_global_px"] - oy)
 
-        return self._finalize_transcripts(df, name, coord_map, src, header)
+        return self._finalize_transcripts(df, name, coord_map, src, header, unparseable)
 
     def _read_transcripts_csv(self, src: Path) -> dict[str, PointsModel]:
         """Read small transcripts directly from CSV."""
         logger.info("[transcripts] Reading %s into memory...", src.name)
         df = _read_transcripts_csv(src, self.dataset.dataset_id)
+        unparseable = df.attrs.pop("unparseable", [])
         header = _transcript_header(list(pd.read_csv(src, nrows=0).columns), src)
         if self.fovs:
             df = df[df["fov"].isin(list(self.fovs))]
@@ -710,7 +721,7 @@ class CosMxDatasetReader:
         # alignment error in spatialdata when it independently converts the
         # feature column and the coordinate columns to separate Dask objects.
         ddf = dd.from_pandas(df, npartitions=max(1, len(df) // 2_000_000))
-        return self._finalize_transcripts(ddf, name, coord_map, src, header)
+        return self._finalize_transcripts(ddf, name, coord_map, src, header, unparseable)
 
     def _transcript_naming(self, df) -> tuple[str, dict[str, str]]:
         """Determine element name and coordinate mapping for transcripts.
@@ -1692,11 +1703,14 @@ def _assemble_sdata(
     columns_renamed = {
         nm: p.attrs.pop("cosmx_columns_renamed") for nm, p in points.items() if "cosmx_columns_renamed" in p.attrs
     }
+    unparseable = {nm: p.attrs.pop("cosmx_unparseable") for nm, p in points.items() if "cosmx_unparseable" in p.attrs}
     sdata.attrs["cosmx"] = {
         **_pixel_size_um(dataset, tables, pixel_size_um),
         **(fov_size_info or {"fov_size_px": None, "fov_size_source": None}),
         **(orientation or {"orientation": None, "orientation_reason": None}),
         **({"transcript_columns_renamed": columns_renamed} if columns_renamed else {}),
+        # deposit defects: numeric cells that are no number, stored as NaN with their rows kept
+        **({"transcript_unparseable_values": unparseable} if unparseable else {}),
     }
     if sdata.attrs["cosmx"]["pixel_size_um"] is not None:
         _add_microns(sdata, sdata.attrs["cosmx"]["pixel_size_um"])

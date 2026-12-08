@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import csv
 import gzip
+import itertools
+import json
 import math
 import re
 import shutil
@@ -731,6 +733,52 @@ def _is_valid_parquet(path: Path) -> bool:
         return False
 
 
+# A numeric cell as CSV writes it; anything else in a numeric column is a deposit defect (Bruker's own Run5642_S3
+# tx_file.csv line 29,518,023 holds "-6384.2.499666667"): stored as NaN and recorded, the row kept.
+_NUMBER_RE = r"^\s*(?:[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?|(?i:[-+]?(?:nan|inf|infinity)))\s*$"
+UNPARSEABLE_SUFFIX = ".unparseable.json"
+
+
+def _column_types(text: dict[str, list[str | None]], forced: set[str]) -> dict[str, pa.DataType]:
+    """Each column's type from its first values (text): ``forced`` and the columns whose non-empty values are almost all
+    numbers (at most 1 in 1000, or 1, not) are numeric, int64 when every number is a whole one, else float64; others text."""
+    num = re.compile(_NUMBER_RE)
+    out = {}
+    for name, vals in text.items():
+        vals = [v for v in vals if v is not None and v.strip() != ""]
+        good = [v for v in vals if num.match(v)]
+        if name in forced or (vals and len(vals) - len(good) <= max(1, len(vals) // 1000)):
+            whole = name not in forced and all(re.fullmatch(r"\s*[-+]?\d+\s*", v) for v in good)
+            out[name] = pa.int64() if whole else pa.float64()
+        else:
+            out[name] = pa.string()
+    return out
+
+
+def _tolerant_cast(batch: pa.RecordBatch, types: dict[str, pa.DataType], first_line: int, defects: list[dict]) -> pa.Table:
+    """``batch`` (every column read as text) cast to ``types``; an unparseable numeric cell becomes null.
+
+    Each such cell is appended to ``defects`` as ``{line, column, value, row}``: ``line`` is its 1-based line in the
+    file (``first_line`` is the batch's first row's), ``row`` the row's fields joined by commas.
+    """
+    import pyarrow.compute as pc
+
+    cols = {}
+    for name, col in zip(batch.schema.names, batch.columns, strict=True):
+        target = types[name]
+        if not (pa.types.is_floating(target) or pa.types.is_integer(target)):
+            cols[name] = col if target == pa.string() else pc.cast(col, target)
+            continue
+        blank = pc.or_kleene(pc.is_null(col), pc.equal(pc.utf8_trim_whitespace(col), ""))
+        ok = pc.or_kleene(blank, pc.match_substring_regex(col, _NUMBER_RE))
+        if bad := pc.indices_nonzero(pc.invert(ok)).to_pylist():
+            for i in bad:
+                row = ",".join("" if (v := c[i].as_py()) is None else str(v) for c in batch.columns)
+                defects.append({"line": first_line + i, "column": name, "value": col[i].as_py(), "row": row})
+        cols[name] = pc.cast(pc.if_else(pc.or_kleene(blank, pc.invert(ok)), pa.scalar(None, pa.string()), col), target)
+    return pa.table(cols)
+
+
 def _stream_csvgz_to_parquet(
     src: Path,
     parquet_path: Path,
@@ -738,22 +786,19 @@ def _stream_csvgz_to_parquet(
     row_group_rows: int = 5_000_000,
     n_workers: int | None = None,
     block_size: int = 32 << 20,
-) -> None:
+) -> list[dict]:
+    """Stream the transcript CSV into ``parquet_path``; return its unparseable numeric cells (see :func:`_tolerant_cast`)."""
     total_rows = _count_csv_rows(src, n_workers=n_workers)
     if total_rows == 0:
         raise ValueError(f"{src} appears empty or header-only")
 
-    if src.suffix != ".gz":
-        fin: io.BufferedReader | io.RawIOBase | gzip.GzipFile = open(src, "rb")
-    elif n_workers and n_workers > 1 and shutil.which("pigz"):
-        proc = subprocess.Popen(
-            ["pigz", f"-p{n_workers}", "-dc", str(src)],
-            stdout=subprocess.PIPE,
-            bufsize=2**20,
-        )
-        fin = proc.stdout  # type: ignore[assignment]
-    else:
-        fin = gzip.open(src, "rb")
+    def open_src():
+        if src.suffix != ".gz":
+            return open(src, "rb"), None
+        if n_workers and n_workers > 1 and shutil.which("pigz"):
+            proc = subprocess.Popen(["pigz", f"-p{n_workers}", "-dc", str(src)], stdout=subprocess.PIPE, bufsize=2**20)
+            return proc.stdout, proc
+        return gzip.open(src, "rb"), None
 
     # Columns like y_global_px can mix plain ints and scientific notation
     # (e.g. "1e+05"), which Arrow's int64 auto-inference can't handle.
@@ -771,22 +816,34 @@ def _stream_csvgz_to_parquet(
     # high-cardinality key (e.g. "cell", GSE278133) is dictionary-typed there and fails once a later block has more
     # than 50 values. Parquet dictionary-encodes strings on write anyway.
     read_opts = pacsv.ReadOptions(block_size=block_size)
-    convert_opts = pacsv.ConvertOptions(column_types={c: pa.float64() for c in _float_cols})
-    reader = pacsv.open_csv(fin, read_options=read_opts, convert_options=convert_opts)
-
+    fin, proc = open_src()
+    header = next(csv.reader([fin.readline().decode()]))
+    fin.close()
+    if proc is not None:
+        proc.wait()
+    # read as text, typed from the first block and cast per batch: an unparseable numeric cell becomes null instead of
+    # failing the whole file
+    fin, proc = open_src()
+    reader = pacsv.open_csv(
+        fin, read_options=read_opts, convert_options=pacsv.ConvertOptions(column_types={n: pa.string() for n in header})
+    )
+    first = reader.read_next_batch()
+    types = _column_types({n: first.column(n).to_pylist() for n in header}, _float_cols)
+    inferred = pa.schema([(n, types[n]) for n in header])
+    defects: list[dict] = []
+    line = 2  # the first data row's line (one header line; a quoted field holding a newline would shift this)
     with (
-        pq.ParquetWriter(parquet_path, reader.schema, compression="zstd") as writer,
+        pq.ParquetWriter(parquet_path, inferred, compression="zstd") as writer,
         tqdm(total=total_rows, unit="rows", desc="CSV -> Parquet", unit_scale=True, dynamic_ncols=True) as bar,
     ):
-        for batch in reader:
-            writer.write_table(
-                pa.Table.from_batches([batch]),
-                row_group_size=row_group_rows,
-            )
+        for batch in itertools.chain([first], reader):
+            writer.write_table(_tolerant_cast(batch, types, line, defects), row_group_size=row_group_rows)
+            line += batch.num_rows
             bar.update(batch.num_rows)
-
-    if hasattr(fin, "close"):
-        fin.close()
+    fin.close()
+    if proc is not None:
+        proc.wait()
+    return defects
 
 
 def _count_csv_rows(src: Path, *, n_workers: int | None = None) -> int:
@@ -860,10 +917,14 @@ def _parquet_cache_for_tx(
     # truncated file would be taken as a finished cache by the next run
     tmp_path = parquet_path.with_suffix(".parquet.tmp")
     try:
-        _stream_csvgz_to_parquet(src, tmp_path, row_group_rows=row_group_rows, n_workers=n_workers)
+        defects = _stream_csvgz_to_parquet(src, tmp_path, row_group_rows=row_group_rows, n_workers=n_workers)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+    unparseable = parquet_path.with_suffix(UNPARSEABLE_SUFFIX)
+    unparseable.unlink(missing_ok=True)
+    if defects:  # beside the cache, so a reused cache still reports them
+        unparseable.write_text(json.dumps(defects))
     tmp_path.replace(parquet_path)
 
     if not _is_valid_parquet(parquet_path):
@@ -890,10 +951,23 @@ def _maybe_warn_big_file(src: Path, *, threshold_gb: float = 1.0) -> bool:
 
 def _read_transcripts_csv(path: Path, dataset_id: str | None, nrows: int | None = None) -> pd.DataFrame:
     src = _resolve_tx_path(path, dataset_id)
-    if src.suffix == ".gz":
-        df = pd.read_csv(src, compression="gzip", nrows=nrows)
-    else:
-        df = pd.read_csv(src, nrows=nrows)
+    head = pd.read_csv(src, nrows=10_000, dtype=str)
+    types = _column_types({c: [None if pd.isna(v) else v for v in head[c]] for c in head.columns}, set())
+    numeric = [c for c, t in types.items() if t != pa.string()]
+    df = pd.read_csv(src, nrows=nrows, dtype={c: str for c in numeric})  # numeric columns as text, cast below
+    defects = []
+    for c in numeric:
+        text = df[c]
+        ok = text.isna() | text.str.match(_NUMBER_RE).fillna(False)
+        defects += [{"line": int(i) + 2, "column": c, "value": text[i]} for i in df.index[~ok]]
+        df[c] = pd.to_numeric(text.where(ok))
+    if defects:  # the deposited line itself (a small file: one more pass)
+        want = {d["line"] for d in defects}
+        with (gzip.open(src, "rt") if src.suffix == ".gz" else open(src)) as fh:
+            lines = {n: ln.rstrip("\r\n") for n, ln in enumerate(fh, 1) if n in want}
+        for d in defects:
+            d["row"] = lines[d["line"]]
+    df.attrs["unparseable"] = defects
 
     needed = ["x_global_px", "y_global_px", "target"]
     missing = [c for c in needed if c not in df.columns]
