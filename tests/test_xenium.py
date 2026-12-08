@@ -484,7 +484,7 @@ def test_xenium_parquet_only_hex_labels(tmp_path: Path) -> None:
     assert set(sdata["table"].obs["cell_labels"]) == set(ref["table"].obs["cell_labels"])
 
 
-def test_xenium_degenerate_boundary_dropped(tmp_path: Path) -> None:
+def test_xenium_degenerate_boundary_kept_in_uns(tmp_path: Path) -> None:
     # XOA occasionally emits boundaries with < 4 coordinates, which shapely cannot turn into a ring
     import shutil
 
@@ -494,11 +494,19 @@ def test_xenium_degenerate_boundary_dropped(tmp_path: Path) -> None:
     first = b["cell_id"].iloc[0]
     b = pd.concat([b[b["cell_id"] == first].head(3), b[b["cell_id"] != first]])
     b.to_csv(tmp_path / "cell_boundaries.csv.gz", index=False)
-    with pytest.warns(UserWarning, match="Dropping 1 degenerate polygons"):
+    with pytest.warns(UserWarning, match="1 boundaries with fewer than 4 vertices"):
         sdata = xenium(tmp_path, morphology_mip=False, morphology_focus=False, aligned_images=False)
     assert len(sdata["cell_boundaries"]) == 29
     assert first not in sdata["cell_boundaries"].index
     assert sdata["table"].n_obs == 30
+    # never dropped: the deposited vertices of the non-polygon stay in the table's uns (sddb p75xb535ug)
+    sdata.write(tmp_path / "s.zarr")
+    from spatialdata import read_zarr
+
+    kept = read_zarr(tmp_path / "s.zarr")["table"].uns["spatialdata_io"]["degenerate_polygons"]["cell_boundaries"]
+    assert kept["n"] == 1 and list(kept["n_vertices"]) == [3]
+    want = b[b["cell_id"] == first][["vertex_x", "vertex_y"]].to_numpy()
+    np.testing.assert_allclose(np.column_stack([kept["vertex_x"], kept["vertex_y"]]), want)
 
 
 def test_xenium_csv_only_hex_without_label_id(tmp_path: Path) -> None:

@@ -535,10 +535,14 @@ def xenium(
                     indices_mapping=indices_mapping,
                     is_nucleus=is_nucleus,
                     joined=(joined := {}),
+                    degenerate=(degenerate := {}),
                 )
                 if joined and table is not None:
                     note = table.uns.setdefault("spatialdata_io", {}).setdefault("split_polygons_joined", {})
                     note[f"{name}_boundaries"] = joined
+                if degenerate and table is not None:
+                    note = table.uns.setdefault("spatialdata_io", {}).setdefault("degenerate_polygons", {})
+                    note[f"{name}_boundaries"] = degenerate
         if want_labels:
             if masks:
                 labels[f"{name}_labels"] = _get_labels(
@@ -690,6 +694,7 @@ def _get_polygons(
     indices_mapping: pd.DataFrame | None = None,
     is_nucleus: bool = False,
     joined: dict[str, Any] | None = None,
+    degenerate: dict[str, Any] | None = None,
 ) -> GeoDataFrame | None:
     """Parse boundary polygons from a parquet file.
 
@@ -790,8 +795,23 @@ def _get_polygons(
     sizes = group_ends - group_starts
     keep = sizes >= 4
     if not keep.all() and (has_label_id or indices_mapping is None):
+        # not a polygon, but deposited: its id and vertices go to the table's uns (``degenerate`` from the caller)
+        bad = np.flatnonzero(~keep)
+        if degenerate is not None:
+            starts = group_starts[bad]
+            verts = np.concatenate([coords[a:b] for a, b in zip(starts, group_ends[bad], strict=True)])
+            degenerate.update(  # flat arrays: storable in the table's uns (a ragged list is not)
+                {
+                    "n": len(bad),
+                    "ids": np.asarray([str(v) for v in id_col.take(pa.array(starts)).to_pylist()]),
+                    "n_vertices": sizes[bad].astype(np.int64),
+                    "vertex_x": verts[:, 0],
+                    "vertex_y": verts[:, 1],
+                }
+            )
         warnings.warn(
-            f"Dropping {int((~keep).sum())} degenerate polygons with fewer than 4 vertices from {file}.",
+            f"{len(bad)} boundaries with fewer than 4 vertices in {file} are no polygon; they are kept in "
+            "table.uns['spatialdata_io']['degenerate_polygons'], not in the shapes.",
             UserWarning,
             stacklevel=3,
         )
