@@ -1016,7 +1016,8 @@ def _get_points(path: Path, specs: dict[str, Any]) -> pa.Table:
         cat_dtype = table[XeniumKeys.FEATURE_NAME].dtype
     else:
         # get unique categories (fast)
-        categories = table[XeniumKeys.FEATURE_NAME].drop_duplicates().compute()
+        # a null feature_name (GSE: GSM9638040 transcripts.parquet) stays a null row; it is no category
+        categories = table[XeniumKeys.FEATURE_NAME].drop_duplicates().compute().dropna()
         if needs_decode:
             categories = categories.str.decode("utf-8")
         cat_dtype = pd.CategoricalDtype(categories=categories)

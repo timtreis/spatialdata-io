@@ -265,3 +265,21 @@ def test_a_xenium_ranger_rename_keeps_the_analyzer_version(command: str, version
         "xenium_ranger": {"command_line": command, "version": "xenium-3.1.1.0"},
     }
     assert str(_parse_version_of_xenium_analyzer(specs)) == version
+
+
+def test_transcripts_with_a_null_feature_name_keep_every_row(tmp_path: Path) -> None:
+    # GSM9638040 (sddb_3qh3t7jdbw): "Categorical categories cannot be null" from a transcript without feature_name
+    from spatialdata_io.readers.xenium import _get_points
+
+    pd.DataFrame(
+        {
+            "feature_name": ["A", None, "B"],
+            "x_location": [1.0, 2.0, 3.0],
+            "y_location": [1.0, 2.0, 3.0],
+            "z_location": [0.0, 0.0, 0.0],
+            "cell_id": ["c1", "c1", "c2"],
+        }
+    ).to_parquet(tmp_path / "transcripts.parquet")
+    pts = _get_points(tmp_path, {"pixel_size": 1.0}).compute()
+    assert len(pts) == 3 and pts["feature_name"].isna().sum() == 1
+    assert list(pts["feature_name"].cat.categories) == ["A", "B"]
