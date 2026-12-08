@@ -79,7 +79,24 @@ def test_a_barcode_missing_from_the_reference_is_refused(tmp_path: Path) -> None
         _read(root, array_reference="ref.csv")
 
 
+def _shift_one(root: Path, cols: float) -> None:
+    """Move the first spot ``cols`` column steps along x in the deposited positions."""
+    f = root / "spatial" / "tissue_positions_list.csv"
+    lines = f.read_text().splitlines()
+    *head, y, x = lines[0].split(",")
+    lines[0] = ",".join([*head, y, str(float(x) + cols * PX_PER_COL)])
+    f.write_text("\n".join(lines) + "\n")
+
+
 def test_positions_that_dont_fit_the_reference_are_refused(tmp_path: Path) -> None:
-    root, *_ = _deposit(tmp_path, flip_col=True, jitter=0.4 * PX_PER_COL)
+    root, *_ = _deposit(tmp_path, flip_col=True)
+    _shift_one(root, 0.95)  # nearer the midpoint (1.0) to the next array position than to its own
     with pytest.raises(ValueError, match="don't fit the reference array"):
         _read(root, array_reference="ref.csv")
+
+
+def test_space_ranger_distortion_up_to_its_measured_range_fits(tmp_path: Path) -> None:
+    # 9 Space Ranger deposits (GSE310073, GSE325755, GSE271077): max 0.38 to 0.63 column steps off an affine fit
+    root, *_ = _deposit(tmp_path, flip_col=True)
+    _shift_one(root, 0.6)
+    assert _read(root, array_reference="ref.csv")["table"].n_obs == 36

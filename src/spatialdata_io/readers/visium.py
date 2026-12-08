@@ -490,11 +490,14 @@ _ARRAY_COL_UM = 50.0
 _SPOT_DIAMETER_UM = 55.0
 
 
-_MAX_OFF_LATTICE_COLS = 0.25  # a spot further than a quarter column step (12.5 µm) from its array position: not a fit
+# A spot further than 0.75 column steps (37.5 µm) from its array position is not a fit. The nearest other position is
+# 2 steps away, so 1.0 is the ambiguous midpoint; 0.75 keeps a quarter step from it. Space Ranger's own positions are
+# not affine to that precision: 9 deposits (GSE310073, GSE325755, GSE271077) reach max 0.38 to 0.63, p99 0.28 to 0.35.
+_MAX_OFF_LATTICE_COLS = 0.75
 
 
 def _lattice_fits(array_col_row: np.ndarray, spot_xy: np.ndarray) -> None:
-    """Raise unless every spot lies within a quarter column step of the affine fit of its array position.
+    """Raise unless every spot lies within 0.75 column steps of the affine fit of its array position.
 
     The fit is affine in ``(array_col, array_row)``: a whole-array mirror fits as well as the right numbering, so
     this checks that each spot's pixel position belongs to its array position, not the numbering's direction.
