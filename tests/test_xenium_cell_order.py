@@ -250,3 +250,18 @@ def test_boundaries_keep_cell_ids_when_the_xoa_version_is_unparsed(tmp_path: Pat
     store.close()
     got = xenium(tmp_path, **OFF).shapes["cell_boundaries"]
     assert list(got.index) == list(ids)
+
+
+@pytest.mark.parametrize(
+    ("command", "version"),
+    [("xeniumranger rename --xenium-bundle x/outs --id y", "1.6.0"), ("xeniumranger resegment --xenium-bundle x", "3.1.1")],
+)
+def test_a_xenium_ranger_rename_keeps_the_analyzer_version(command: str, version: str) -> None:
+    # GSE297945: XOA 1.6.0.8 output renamed by Xenium Ranger 3.1.1 keeps the 1.6 layout (seg_mask_value)
+    from spatialdata_io.readers.xenium import _parse_version_of_xenium_analyzer
+
+    specs = {
+        "analysis_sw_version": "xenium-1.6.0.8",
+        "xenium_ranger": {"command_line": command, "version": "xenium-3.1.1.0"},
+    }
+    assert str(_parse_version_of_xenium_analyzer(specs)) == version

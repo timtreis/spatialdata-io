@@ -1607,8 +1607,11 @@ def _parse_version_of_xenium_analyzer(
     # resegment the data (e.g. 'xenium-3.0.1.1').
     # When parsing the outs/ folder from the resegmented data, this version (rather than the original 'analysis_sw_version') is used
     # whenever a code branch is dependent on the data version
-    if specs.get(XeniumKeys.XENIUM_RANGER):
-        string = specs[XeniumKeys.XENIUM_RANGER]["version"]
+    ranger = specs.get(XeniumKeys.XENIUM_RANGER) or {}
+    # `xeniumranger rename` only renames the run and region: the data keep the analyzer's layout (GSE297945, XOA
+    # 1.6.0.8 renamed by Xenium Ranger 3.1.1 still ships seg_mask_value)
+    if ranger and not str(ranger.get("command_line", "")).split()[1:2] == ["rename"]:
+        string = ranger["version"]
     else:
         string = specs[XeniumKeys.ANALYSIS_SW_VERSION]
 
