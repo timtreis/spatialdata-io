@@ -307,9 +307,16 @@ def _read_roi(
 def _parse_mask(
     path: Path, shape: tuple[int, ...], transformations: dict[str, Any], labels_models_kwargs: Mapping[str, Any]
 ) -> Any:
-    """A mask TIFF as a labels element; it must have the image's ``(y, x)`` shape."""
+    """A mask TIFF as a labels element; it must have the image's ``(y, x)`` shape.
+
+    A mask larger than its image whose extra rows and columns are all background is cropped to the image: the padding
+    holds no cell (zenodo:6838169, 512 x 512 masks of 500 x 500 ROIs).
+    """
     mask = tifffile.imread(path, is_ome=False)
     mask = mask.reshape(mask.shape[-2:]) if mask.ndim > 2 and mask.size == mask.shape[-2] * mask.shape[-1] else mask
+    h, w = shape
+    if mask.shape[0] >= h and mask.shape[1] >= w and not mask[h:].any() and not mask[:, w:].any():
+        mask = mask[:h, :w]
     if mask.shape != tuple(shape):
         raise ValueError(f"Mask {path} has shape {mask.shape}; expected {tuple(shape)}.")
     return Labels2DModel.parse(

@@ -151,6 +151,21 @@ def test_errors(tmp_path: Path) -> None:
         imc(path, labels={"cells": tmp_path / "mask.tiff"})
 
 
+def test_a_mask_padded_with_background_is_cropped_to_its_image(tmp_path: Path) -> None:
+    # zenodo:6838169 melanoma_IMC_data: 500 x 500 ROIs with 512 x 512 masks, the extra rows and columns all 0
+    path = tmp_path / "roi.tiff"
+    tifffile.imwrite(path, _DATA)
+    mask = np.zeros((48, 32), dtype=np.uint16)
+    mask[5:9, 5:9], mask[39, 29] = 1, 2
+    tifffile.imwrite(tmp_path / "mask.tiff", mask)
+    labels = imc(path, labels={"cells": tmp_path / "mask.tiff"})["roi_cells_labels"]["scale0"]["image"]
+    np.testing.assert_array_equal(labels.values, mask[:40, :30])
+    mask[40, 0] = 3  # a label in the padding would be cut off
+    tifffile.imwrite(tmp_path / "mask.tiff", mask)
+    with pytest.raises(ValueError, match="expected"):
+        imc(path, labels={"cells": tmp_path / "mask.tiff"})
+
+
 def test_several_rois_each_in_its_own_frame(tmp_path: Path) -> None:
     rois, masks = [], []
     for i in (7, 8):
