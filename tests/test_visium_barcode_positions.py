@@ -86,8 +86,8 @@ def test_a_deposit_with_tissue_positions_keeps_them(tmp_path: Path) -> None:
         visium(_space_ranger(tmp_path / "S1"), barcode_coordinates=_whitelists(tmp_path / "bc"))
 
 
-def test_an_image_is_refused(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="no image is registered"):
+def test_an_image_without_a_loupe_alignment_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="an image needs `loupe_alignment`"):
         visium(_counts_only(tmp_path), barcode_coordinates=_whitelists(tmp_path / "bc"), fullres_image_file="x.tif")
 
 
@@ -99,3 +99,89 @@ def test_no_scale_factor_warning(
     monkeypatch.setattr(logger, "propagate", True)  # spatialdata's logger does not reach caplog otherwise
     visium(_counts_only(tmp_path), barcode_coordinates=_whitelists(tmp_path / "bc"))
     assert "scale factors" not in caplog.text
+
+
+def _loupe(root: Path, dots: bool = True, ome_um_per_px: float | None = None) -> None:
+    """A Loupe alignment json and its H&E tif: 60 px between neighbouring spots (0.6 px/µm), fiducials as dark dots."""
+    import json
+
+    import tifffile
+
+    img = np.full((400, 400, 3), 220, np.uint8)
+    fiducials = [(x, y) for x in (40, 360) for y in (40, 200, 360)]
+    yy, xx = np.mgrid[:400, :400]
+    if dots:
+        for x, y in fiducials:
+            img[np.hypot(xx - x, yy - y) <= 10] = 60
+    oligo = [
+        {"row": r - 1, "col": c - 1, "imageX": 100 + (c - 1) * 30.0, "imageY": 100 + (r - 1) * 52.0}
+        | ({"tissue": True} if b != "AACA" else {})
+        for b, (c, r) in _V12.items()
+    ]
+    fid = [{"imageX": float(x), "imageY": float(y), "dia": 20.0} for x, y in fiducials]
+    (root / "align.json").write_text(json.dumps({"oligo": oligo, "fiducial": fid}))
+    meta = {"PhysicalSizeX": ome_um_per_px, "PhysicalSizeY": ome_um_per_px} if ome_um_per_px else None
+    tifffile.imwrite(root / "he.tif", img, ome=bool(meta), metadata=meta, photometric="rgb")
+
+
+def test_a_loupe_alignment_places_the_spots_in_the_image(tmp_path: Path) -> None:
+    root = _counts_only(tmp_path)
+    _loupe(root, ome_um_per_px=1 / 0.6)
+    sdata = visium(
+        root,
+        fullres_image_file="he.tif",
+        barcode_coordinates=_whitelists(tmp_path / "bc"),
+        loupe_alignment="align.json",
+    )
+    circles = sdata.shapes["S1"]
+    np.testing.assert_allclose(
+        np.column_stack([circles.geometry.x, circles.geometry.y]), [[100, 100], [160, 100], [130, 152]]
+    )
+    np.testing.assert_allclose(circles["radius"], 27.5 * 0.6)  # 55 µm from the 60 px spot spacing
+    assert list(sdata.images) == ["S1_full_image"]
+    rec = sdata["table"].uns["spatialdata_io"]["positions_from_barcodes"]
+    assert rec["frame"] == "he.tif pixels (Loupe alignment)"
+    loupe = rec["loupe_alignment"]
+    assert loupe["reason"] is None and loupe["n_tissue_differing"] == 0 and loupe["fiducial_contrast"] > 0.5
+    assert loupe["pixel_size"].startswith("image 1.66")
+
+
+@pytest.mark.parametrize(
+    ("dots", "ome", "reason"),
+    [(False, None, "fiducials don't land on the image's dots"), (True, 2.0, "image pixel size 2.0 µm")],
+)
+def test_a_loupe_alignment_that_fails_a_check_leaves_the_spots_in_the_array_frame(
+    tmp_path: Path, dots: bool, ome: float | None, reason: str
+) -> None:
+    root = _counts_only(tmp_path)
+    _loupe(root, dots=dots, ome_um_per_px=ome)
+    sdata = visium(
+        root,
+        fullres_image_file="he.tif",
+        barcode_coordinates=_whitelists(tmp_path / "bc"),
+        loupe_alignment="align.json",
+    )
+    assert not sdata.images
+    rec = sdata["table"].uns["spatialdata_io"]["positions_from_barcodes"]
+    assert rec["frame"] == "array, orientation vs tissue unknown" and rec["loupe_alignment"]["reason"].startswith(
+        reason
+    )
+
+
+def test_without_an_ome_pixel_size_the_spot_spacing_gives_it(tmp_path: Path) -> None:
+    root = _counts_only(tmp_path)
+    _loupe(root)
+    sdata = visium(
+        root,
+        fullres_image_file="he.tif",
+        barcode_coordinates=_whitelists(tmp_path / "bc"),
+        loupe_alignment="align.json",
+    )
+    assert sdata["table"].uns["spatialdata_io"]["positions_from_barcodes"]["loupe_alignment"]["pixel_size"] == (
+        "pixel size from array pitch"
+    )
+
+
+def test_a_loupe_alignment_needs_the_image(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="`loupe_alignment` needs"):
+        visium(_counts_only(tmp_path), barcode_coordinates=_whitelists(tmp_path / "bc"), loupe_alignment="align.json")

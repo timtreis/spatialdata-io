@@ -51,6 +51,7 @@ def visium(
     min_barcode_match: float = 1.0,
     array_reference: str | Path | None = None,
     barcode_coordinates: str | Path | None = None,
+    loupe_alignment: str | Path | None = None,
     imread_kwargs: Mapping[str, Any] = MappingProxyType({}),
     image_models_kwargs: Mapping[str, Any] = MappingProxyType({}),
     **kwargs: Any,
@@ -135,6 +136,12 @@ def visium(
         (after ``barcode_rule`` and without the ``-1`` suffix) must give each the same position, else this raises.
         Coordinates are µm in the array frame, whose orientation relative to the tissue is unknown; there are no
         images. Recorded in each table's ``uns["spatialdata_io"]["positions_from_barcodes"]``.
+    loupe_alignment
+        With ``barcode_coordinates`` and ``fullres_image_file``: a Loupe Browser manual alignment json (``.json`` or
+        ``.json.gz``) giving each array position's pixel position in that image. The spots are placed in the image only
+        if the json's fiducials land on the image's fiducial dots and the image's own pixel size (OME-TIFF), if stated,
+        is within 2% of the one from the 100 µm spot spacing; else the spots stay in the array frame and the image is
+        not read. The checks and their outcome are recorded under ``positions_from_barcodes["loupe_alignment"]``.
     imread_kwargs
         Keyword arguments passed to :func:`dask_image.imread.imread`.
     image_models_kwargs
@@ -205,14 +212,27 @@ def visium(
     adata, _ = _read_counts(path, counts_file=counts_file, library_id=library_id, **kwargs)
 
     from_barcodes = None
+    if loupe_alignment is not None and (barcode_coordinates is None or fullres_image_file is None):
+        raise ValueError("`loupe_alignment` needs `barcode_coordinates` and `fullres_image_file`.")
+    if barcode_coordinates is not None and fullres_image_file is not None and loupe_alignment is None:
+        raise ValueError("`barcode_coordinates` places spots in the array frame; an image needs `loupe_alignment`.")
     if barcode_coordinates is not None:
-        if fullres_image_file is not None:
-            raise ValueError("`barcode_coordinates` places spots in the array frame, which no image is registered to.")
         if tissue_positions_file is not None or any(
             (path / "spatial" / f).exists() for f in (VisiumKeys.SPOTS_FILE_1, VisiumKeys.SPOTS_FILE_2)
         ):
             raise ValueError(f"{path} has tissue_positions; `barcode_coordinates` is for a deposit without them.")
         coords, from_barcodes = _barcode_positions(adata.obs_names, Path(barcode_coordinates), barcode_rule)
+        if loupe_alignment is not None:
+            assert fullres_image_file is not None
+            placed, from_barcodes["loupe_alignment"] = _loupe_alignment(
+                coords, path / loupe_alignment, path / fullres_image_file
+            )
+            if placed is None:
+                logger.warning(f"{loupe_alignment} not used ({from_barcodes['loupe_alignment']['reason']}): no image.")
+                fullres_image_file = None
+            else:
+                coords = placed
+                from_barcodes["frame"] = f"{Path(fullres_image_file).name} pixels (Loupe alignment)"
         what = f"{counts_file} vs {'/'.join(from_barcodes['whitelists'])}"
     elif (path / "spatial" / VisiumKeys.SPOTS_FILE_1).exists() or (
         tissue_positions_file is not None and str(VisiumKeys.SPOTS_FILE_1) in str(tissue_positions_file)
@@ -562,6 +582,69 @@ def _barcode_positions(
         "in_tissue": "filtered matrix (assumed spaceranger call)",
     }
     return coords, record
+
+
+# Loupe alignment gates. Fiducial contrast is 1 - mean(inside the dot) / mean(ring around it). GSE229699 (GSM7173404,
+# GSM7173405, GSM7173406) measures 0.098 to 0.106 at the json's positions, and -0.026 to 0.036 with the positions
+# shifted by 0.8 dots or mirrored in x; 0.07 sits between them.
+_MIN_FIDUCIAL_CONTRAST = 0.07
+_MAX_PIXEL_SIZE_DIFF = 0.02  # the image's own pixel size vs the one from the 100 µm spot spacing
+
+
+def _loupe_alignment(coords: pd.DataFrame, json_file: Path, image_file: Path) -> tuple[pd.DataFrame | None, dict]:
+    """Place the spots in ``image_file`` with a Loupe alignment json, or return ``None`` and the reason it was not used.
+
+    ``coords`` are :func:`_barcode_positions`' (array row/col per barcode); the json gives each array position's
+    pixel position in the image. It is trusted only if its fiducials land on the image's dark fiducial dots and, when the
+    image (OME-TIFF) states its pixel size, that agrees with the one from the 100 µm spot spacing.
+    """
+    import gzip
+
+    import tifffile
+    import zarr
+
+    with (gzip.open if json_file.suffix == ".gz" else open)(json_file, "rb") as f:
+        loupe = json.load(f)
+    oligo = pd.DataFrame(loupe["oligo"]).set_index(["row", "col"])
+    um_per_px = 1 / _px_per_um(
+        oligo.index.to_frame()[["col", "row"]].to_numpy(float), oligo[["imageX", "imageY"]].to_numpy()
+    )
+    record: dict[str, Any] = {"file": json_file.name, "image": image_file.name, "um_per_px": um_per_px}
+    with tifffile.TiffFile(image_file) as tif:
+        ome = re.search(r'PhysicalSizeX="([0-9.eE+-]+)"', tif.ome_metadata or "")
+        img = zarr.open(tif.pages[0].aszarr(), mode="r")  # read patch by patch, not the whole image
+        r = loupe["fiducial"][0]["dia"] / 2
+        h = round(3 * r)
+        yy, xx = np.mgrid[-h : h + 1, -h : h + 1]
+        d = np.hypot(xx, yy)
+        inside, ring = [], []
+        for fid in loupe["fiducial"]:
+            x, y = round(fid["imageX"]), round(fid["imageY"])
+            if x - h < 0 or y - h < 0 or x + h + 1 > img.shape[1] or y + h + 1 > img.shape[0]:
+                continue
+            patch = np.asarray(img[y - h : y + h + 1, x - h : x + h + 1], float)
+            patch = patch if patch.ndim == 2 else patch.mean(axis=2)
+            inside.append(patch[d <= 0.7 * r].mean())
+            ring.append(patch[(d >= 1.5 * r) & (d <= 2.5 * r)].mean())
+    record["fiducial_contrast"] = float(1 - np.mean(inside) / np.mean(ring)) if inside else None
+    record["pixel_size"] = f"image {ome.group(1)} µm/px" if ome else "pixel size from array pitch"
+    if not inside:
+        record["reason"] = "no fiducial lies inside the image"
+    elif record["fiducial_contrast"] < _MIN_FIDUCIAL_CONTRAST:
+        record["reason"] = f"fiducials don't land on the image's dots (contrast {record['fiducial_contrast']:.3f})"
+    elif ome and abs(float(ome.group(1)) / um_per_px - 1) > _MAX_PIXEL_SIZE_DIFF:
+        record["reason"] = f"image pixel size {ome.group(1)} µm vs {um_per_px:.4f} from the spot spacing"
+    else:
+        record["reason"] = None
+        xy = oligo.loc[list(zip(coords["array_row"], coords["array_col"], strict=True)), ["imageX", "imageY"]]
+        coords = coords.assign(
+            **{VisiumKeys.SPOTS_X: xy["imageX"].to_numpy(), VisiumKeys.SPOTS_Y: xy["imageY"].to_numpy()}
+        )
+        # in_tissue stays the matrix's barcodes; the json's own tissue calls are compared, not used
+        tissue = set(oligo.index[oligo["tissue"].fillna(False).astype(bool)]) if "tissue" in oligo else set()
+        record["n_tissue_differing"] = len(set(zip(coords["array_row"], coords["array_col"], strict=True)) ^ tissue)
+        return coords, record
+    return None, record
 
 
 def _lattice_fits(array_col_row: np.ndarray, spot_xy: np.ndarray) -> None:
