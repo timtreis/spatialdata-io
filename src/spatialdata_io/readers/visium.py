@@ -50,6 +50,7 @@ def visium(
     barcode_rule: Mapping[str, str] | None = None,
     min_barcode_match: float = 1.0,
     array_reference: str | Path | None = None,
+    barcode_coordinates: str | Path | None = None,
     imread_kwargs: Mapping[str, Any] = MappingProxyType({}),
     image_models_kwargs: Mapping[str, Any] = MappingProxyType({}),
     **kwargs: Any,
@@ -127,6 +128,13 @@ def visium(
         zenodo 10404412); the deposited values are kept in ``obs["array_row_deposited"]``/``["array_col_deposited"]``
         and the count of differing spots in ``uns["spatialdata_io"]["array_reference"]``. Raises if a barcode is
         not in the reference, or the spots don't fit the reference array (see :func:`_lattice_fits`).
+    barcode_coordinates
+        Folder of Space Ranger's slide barcode lists (``visium-v<N>_coordinates.txt``: barcode, column, row; in a
+        Space Ranger install under ``lib/python/cellranger/barcodes``), for a deposit of the counts only (no
+        ``tissue_positions``). Each spot is placed at its slide position: the lists that hold every counts barcode
+        (after ``barcode_rule`` and without the ``-1`` suffix) must give each the same position, else this raises.
+        Coordinates are µm in the array frame, whose orientation relative to the tissue is unknown; there are no
+        images. Recorded in each table's ``uns["spatialdata_io"]["positions_from_barcodes"]``.
     imread_kwargs
         Keyword arguments passed to :func:`dask_image.imread.imread`.
     image_models_kwargs
@@ -196,7 +204,15 @@ def visium(
         kwargs.setdefault("make_unique", False)  # names are made unique per table below
     adata, _ = _read_counts(path, counts_file=counts_file, library_id=library_id, **kwargs)
 
-    if (path / "spatial" / VisiumKeys.SPOTS_FILE_1).exists() or (
+    from_barcodes = None
+    if barcode_coordinates is not None:
+        if tissue_positions_file is not None or any(
+            (path / "spatial" / f).exists() for f in (VisiumKeys.SPOTS_FILE_1, VisiumKeys.SPOTS_FILE_2)
+        ):
+            raise ValueError(f"{path} has tissue_positions; `barcode_coordinates` is for a deposit without them.")
+        coords, from_barcodes = _barcode_positions(adata.obs_names, Path(barcode_coordinates), barcode_rule)
+        what = f"{counts_file} vs {'/'.join(from_barcodes['whitelists'])}"
+    elif (path / "spatial" / VisiumKeys.SPOTS_FILE_1).exists() or (
         tissue_positions_file is not None and str(VisiumKeys.SPOTS_FILE_1) in str(tissue_positions_file)
     ):
         tissue_positions_file = (
@@ -214,23 +230,12 @@ def visium(
         )
     else:
         raise ValueError(f"Cannot find `tissue_positions` file in `{path}`.")
-    coords = pd.read_csv(tissue_positions_file, header=None, index_col=0)
-
-    if tissue_positions_file.name == VisiumKeys.SPOTS_FILE_1:
-        # spaceranger_version < 2.0.0 but header detected: https://github.com/scverse/spatialdata-io/issues/146
-        if "in_tissue" in coords.iloc[0].tolist():
-            coords = pd.read_csv(tissue_positions_file, header=0, index_col=0)
-        else:
-            assert "in_tissue" not in coords.columns
-            coords.columns = ["in_tissue", "array_row", "array_col", "pxl_row_in_fullres", "pxl_col_in_fullres"]
-    else:
-        assert tissue_positions_file.name == VisiumKeys.SPOTS_FILE_2
-        coords = pd.read_csv(tissue_positions_file, header=0, index_col=0)
+    if from_barcodes is None:
+        coords = _read_tissue_positions(tissue_positions_file)
+        what = f"{counts_file} vs {tissue_positions_file.name}"
 
     assert isinstance(adata.obs, pd.DataFrame)
-    barcodes = _match_barcodes(
-        adata, coords.index, barcode_rule, min_barcode_match, f"{counts_file} vs {tissue_positions_file.name}"
-    )
+    barcodes = _match_barcodes(adata, coords.index, barcode_rule, min_barcode_match, what)
     adata.obs = pd.merge(adata.obs, coords, how="left", left_index=True, right_index=True)
     # `coords` above is the raw `tissue_positions` table; the circles are built from the
     # spot coordinates in the order of `adata`, so keep them in a separate variable
@@ -310,6 +315,8 @@ def visium(
         _set_observation_unit(t, None, 55)
         if reference is not None:
             t.uns["spatialdata_io"]["array_reference"] = reference
+        if from_barcodes is not None:
+            t.uns["spatialdata_io"]["positions_from_barcodes"] = from_barcodes
         tables[key] = TableModel.parse(t, region=dataset_id, region_key="region", instance_key="spot_id")
         if var_names_make_unique:
             tables[key].var_names_make_unique()
@@ -494,6 +501,60 @@ _SPOT_DIAMETER_UM = 55.0
 # 2 steps away, so 1.0 is the ambiguous midpoint; 0.75 keeps a quarter step from it. Space Ranger's own positions are
 # not affine to that precision: 9 deposits (GSE310073, GSE325755, GSE271077) reach max 0.38 to 0.63, p99 0.28 to 0.35.
 _MAX_OFF_LATTICE_COLS = 0.75
+
+
+def _read_tissue_positions(file: Path) -> pd.DataFrame:
+    if file.name == VisiumKeys.SPOTS_FILE_2:
+        return pd.read_csv(file, header=0, index_col=0)
+    assert file.name == VisiumKeys.SPOTS_FILE_1
+    coords = pd.read_csv(file, header=None, index_col=0)
+    # spaceranger_version < 2.0.0 but header detected: https://github.com/scverse/spatialdata-io/issues/146
+    if "in_tissue" in coords.iloc[0].tolist():
+        return pd.read_csv(file, header=0, index_col=0)
+    coords.columns = ["in_tissue", "array_row", "array_col", "pxl_row_in_fullres", "pxl_col_in_fullres"]
+    return coords
+
+
+def _barcode_positions(
+    deposited: pd.Index, folder: Path, rule: Mapping[str, str] | None
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """The ``tissue_positions`` columns of the counts barcodes, from Space Ranger's slide barcode lists in ``folder``.
+
+    ``pxl_col_in_fullres``/``pxl_row_in_fullres`` are µm in the array frame: 50 µm per column and 50·√3 µm per row,
+    so neighbouring spots are 100 µm apart.
+    """
+    names = _apply_barcode_rule(deposited.astype(str), rule, "the counts file") if rule else deposited.astype(str)
+    key = names.str.replace(r"-\d+$", "", regex=True)
+    lists = sorted(folder.glob("visium-v*_coordinates.txt"))
+    if not lists:
+        raise FileNotFoundError(f"No visium-v*_coordinates.txt in {folder}.")
+    hits = {}
+    for f in lists:
+        table = pd.read_csv(f, sep="\t", header=None, names=["barcode", "col", "row"], index_col=0)
+        if key.isin(table.index).all():
+            hits[f.name.removesuffix("_coordinates.txt")] = table.loc[key, ["col", "row"]].to_numpy() - 1
+    positions = list(hits.values())
+    if not hits or any((p != positions[0]).any() for p in positions[1:]):
+        raise ValueError(
+            f"no single slide family holds all {len(key)} barcodes (lists holding them all: {sorted(hits) or 'none'})."
+        )
+    col, row = positions[0][:, 0], positions[0][:, 1]
+    coords = pd.DataFrame(
+        {
+            "array_row": row,
+            "array_col": col,
+            VisiumKeys.SPOTS_Y: row * _ARRAY_COL_UM * np.sqrt(3),
+            VisiumKeys.SPOTS_X: col * _ARRAY_COL_UM,
+        },
+        index=names,
+    )
+    record = {
+        "whitelists": sorted(hits),
+        "folder": str(folder),
+        "frame": "array, orientation vs tissue unknown",
+        "in_tissue": "filtered matrix (assumed spaceranger call)",
+    }
+    return coords, record
 
 
 def _lattice_fits(array_col_row: np.ndarray, spot_xy: np.ndarray) -> None:
