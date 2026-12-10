@@ -66,6 +66,12 @@ def test_an_unlisted_barcode_is_refused(tmp_path: Path) -> None:
         visium(root, barcode_coordinates=_whitelists(tmp_path / "bc"))
 
 
+def test_a_matrix_of_every_slide_spot_is_refused(tmp_path: Path) -> None:
+    root = _counts_only(tmp_path, ["CCCA-1", "CCCG-1", "CCCT-1"])  # the whole v3/v4 list: a raw matrix
+    with pytest.raises(ValueError, match="hold all 3 spots of the slide: a raw matrix"):
+        visium(root, barcode_coordinates=_whitelists(tmp_path / "bc"))
+
+
 def test_a_declared_rename_is_undone_first(tmp_path: Path) -> None:
     root = _counts_only(tmp_path, ["Sample1_AAAC-1", "Sample1_AAAG-1", "Sample1_AAAT-1"])
     table = visium(root, barcode_coordinates=_whitelists(tmp_path / "bc"), barcode_rule={"strip_prefix": "Sample1_"})[

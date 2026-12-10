@@ -532,15 +532,19 @@ def _barcode_positions(
     if not lists:
         raise FileNotFoundError(f"No visium-v*_coordinates.txt in {folder}.")
     hits = {}
+    slide_spots = 0
     for f in lists:
         table = pd.read_csv(f, sep="\t", header=None, names=["barcode", "col", "row"], index_col=0)
         if key.isin(table.index).all():
             hits[f.name.removesuffix("_coordinates.txt")] = table.loc[key, ["col", "row"]].to_numpy() - 1
+            slide_spots = len(table)
     positions = list(hits.values())
     if not hits or any((p != positions[0]).any() for p in positions[1:]):
         raise ValueError(
             f"no single slide family holds all {len(key)} barcodes (lists holding them all: {sorted(hits) or 'none'})."
         )
+    if key.nunique() == slide_spots:  # in_tissue is the matrix's barcodes, so a whole-slide (raw) matrix can't be used
+        raise ValueError(f"the counts hold all {slide_spots} spots of the slide: a raw matrix, not the tissue spots.")
     col, row = positions[0][:, 0], positions[0][:, 1]
     coords = pd.DataFrame(
         {
