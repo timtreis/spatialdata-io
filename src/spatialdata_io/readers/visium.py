@@ -206,6 +206,8 @@ def visium(
 
     from_barcodes = None
     if barcode_coordinates is not None:
+        if fullres_image_file is not None:
+            raise ValueError("`barcode_coordinates` places spots in the array frame, which no image is registered to.")
         if tissue_positions_file is not None or any(
             (path / "spatial" / f).exists() for f in (VisiumKeys.SPOTS_FILE_1, VisiumKeys.SPOTS_FILE_2)
         ):
@@ -262,7 +264,8 @@ def visium(
     else:
         # e.g. GSE263617: the hires/lowres images cannot be placed without their scale factors
         scalefactors = {}
-        logger.warning(f"No scale factors file in {path}: the hires/lowres images are skipped.")
+        if from_barcodes is None:  # positions from barcodes have no images to place
+            logger.warning(f"No scale factors file in {path}: the hires/lowres images are skipped.")
     # the circles are the physical spots, placed by the array (spots 100 µm apart), never by spot_diameter_fullres
     placed = ~np.isnan(spot_coords.astype(float)).any(axis=1)  # unmatched barcodes (min_barcode_match < 1) have none
     reference = None

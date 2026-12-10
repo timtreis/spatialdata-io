@@ -78,3 +78,18 @@ def test_a_declared_rename_is_undone_first(tmp_path: Path) -> None:
 def test_a_deposit_with_tissue_positions_keeps_them(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="has tissue_positions"):
         visium(_space_ranger(tmp_path / "S1"), barcode_coordinates=_whitelists(tmp_path / "bc"))
+
+
+def test_an_image_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="no image is registered"):
+        visium(_counts_only(tmp_path), barcode_coordinates=_whitelists(tmp_path / "bc"), fullres_image_file="x.tif")
+
+
+def test_no_scale_factor_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from spatialdata._logging import logger
+
+    monkeypatch.setattr(logger, "propagate", True)  # spatialdata's logger does not reach caplog otherwise
+    visium(_counts_only(tmp_path), barcode_coordinates=_whitelists(tmp_path / "bc"))
+    assert "scale factors" not in caplog.text
