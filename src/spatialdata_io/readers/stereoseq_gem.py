@@ -134,7 +134,8 @@ def _read_gem(path: Path, *, cells: bool) -> tuple[dict[str, str], pd.DataFrame]
                 break
             if m := _HEADER.match(line):
                 header[m[1]] = m[2]
-    dtype = {"geneID": "category", "geneName": "category", "x": np.int64, "y": np.int64, "MIDCount": np.int64}
+    count = {"MIDCount": np.int64, "MIDCounts": np.int64}  # older SAW GEMs name it MIDCounts (GSE264321)
+    dtype = {"geneID": "category", "geneName": "category", "x": np.int64, "y": np.int64} | count
     df = pd.read_csv(
         path, sep="\t", comment="#", dtype=dtype | {"ExonCount": np.int64} | ({"CellID": np.int64} if cells else {})
     )
@@ -142,6 +143,8 @@ def _read_gem(path: Path, *, cells: bool) -> tuple[dict[str, str], pd.DataFrame]
         if "geneName" not in df:
             raise ValueError(f"{path.name} has neither a geneID nor a geneName column: {list(df.columns)}")
         df = df.rename(columns={"geneName": "geneID"})
+    if "MIDCount" not in df and "MIDCounts" in df:
+        df = df.rename(columns={"MIDCounts": "MIDCount"})
     if cells and "CellID" not in df:
         raise ValueError(f"{path.name} has no CellID column; pass it as `gem=`.")
     if (df["x"] < 0).any() or (df["y"] < 0).any():

@@ -81,6 +81,17 @@ def test_gem_with_gene_name_column_and_no_header(tmp_path: Path) -> None:
     assert sorted(table.var_names) == ["Cd8a", "Gnai3"] and table.X.sum() == 6
 
 
+def test_gem_with_the_older_midcounts_column(tmp_path: Path) -> None:
+    # GSE264321: an older SAW GEM, "geneID x y MIDCounts", no #header lines
+    rows = [("Gnai3", 170, 8242, 1), ("Gnai3", 171, 8242, 3), ("Cd8a", 170, 8243, 2)]
+    path = tmp_path / "control_3.txt.gz"
+    path.write_bytes(
+        gzip.compress(("geneID\tx\ty\tMIDCounts\n" + "".join("\t".join(map(str, r)) + "\n" for r in rows)).encode())
+    )
+    table = stereoseq_gem(path, bin_size=2)["table"]
+    assert sorted(table.var_names) == ["Cd8a", "Gnai3"] and table.X.sum() == 6
+
+
 def test_a_stated_resolution_scales_the_bins_and_is_recorded(tmp_path: Path) -> None:
     from spatialdata.transformations import get_transformation
 
