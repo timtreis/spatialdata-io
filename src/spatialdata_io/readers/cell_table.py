@@ -770,7 +770,12 @@ def _read_h5ad(
     """
     adata = ad.read_h5ad(path)
     var: pd.DataFrame
-    if layer is None:
+    if layer is not None and layer.startswith("layers/"):  # a layer named like a reserved value ("raw")
+        layer = layer.removeprefix("layers/")
+        if layer not in adata.layers:
+            raise ValueError(f"Layer {layer!r} not found in {path.name}; available: {list(adata.layers.keys())}.")
+        X, var = adata.layers[layer], cast("Any", adata.var)
+    elif layer is None:
         X, var = adata.X, cast("Any", adata.var)
     elif layer == "raw":
         if adata.raw is None:
@@ -960,7 +965,8 @@ def cell_table(
         ``coordinates_columns`` is given).
     layer
         Counts source of an h5ad file: ``None`` reads ``X``, ``"raw"`` reads ``.raw.X`` (with ``.raw.var``),
-        any other value reads ``layers[layer]``. There is no automatic fallback. Only ``obs`` and ``var`` are
+        ``"layers/<name>"`` reads ``layers[<name>]`` (also a layer named ``raw``) and any other value reads
+        ``layers[layer]``. There is no automatic fallback. Only ``obs`` and ``var`` are
         kept; ``obsm`` is used only as a coordinate source (``spatial`` or ``X_spatial``) when ``x`` / ``y`` are
         not in ``obs`` and no ``coordinates`` file is given. The values are then added to ``obs`` as
         ``obsm_<key>_0`` and ``obsm_<key>_1``, and recorded in ``uns`` as ``obsm:<key>[0]`` and ``obsm:<key>[1]``.

@@ -717,6 +717,20 @@ def test_h5ad_layer_counts(tmp_path: Path) -> None:
     assert table.X.toarray().tolist() == [[1, 2, 0], [3, 0, 4]]
 
 
+def test_h5ad_layer_named_raw(tmp_path: Path) -> None:
+    """GSE251926: integer counts in layers['raw'] and no .raw; "layers/raw" reads the layer, "raw" still means .raw."""
+    f = _h5ad(
+        tmp_path / "a.h5ad",
+        X=np.array([[0.5, 1.2, 0.0], [1.1, 0.0, 0.3]]),
+        obs_cols={"center_x": [1.0, 2.0], "center_y": [3.0, 4.0]},
+        layers={"raw": np.array([[1, 2, 0], [3, 0, 4]])},
+    )
+    table = cell_table(f, unit="um", layer="layers/raw")["table"]
+    assert table.X.toarray().tolist() == [[1, 2, 0], [3, 0, 4]]
+    with pytest.raises(ValueError, match="no .raw"):
+        cell_table(f, unit="um", layer="raw")
+
+
 def test_h5ad_raw(tmp_path: Path) -> None:
     f = _h5ad(
         tmp_path / "a.h5ad",
