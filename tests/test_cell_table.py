@@ -684,6 +684,17 @@ def test_h5ad_obsm_spatial(tmp_path: Path) -> None:
     assert back["table"].uns["spatialdata_io"]["coordinates"]["x"] == "obsm:spatial[0]"
 
 
+def test_h5ad_obsm_columns_named(tmp_path: Path) -> None:
+    """GSE251926 Open-ST: obsm["spatial"] holds (row, col); x="obsm_spatial_1", y="obsm_spatial_0" names them."""
+    f = _h5ad(tmp_path / "a.h5ad", obsm={"spatial": np.array([[1.0, 3.0], [2.0, 4.0]])})
+    sdata = cell_table(f, unit="um", x="obsm_spatial_1", y="obsm_spatial_0")
+    assert list(sdata["cells"].geometry.x) == [3.0, 4.0]
+    assert list(sdata["cells"].geometry.y) == [1.0, 2.0]
+    assert sdata["table"].uns["spatialdata_io"]["coordinates"]["x"] == "obsm:spatial[1]"
+    with pytest.raises(ValueError, match="no obsm"):
+        cell_table(f, unit="um", x="obsm_nope_1", y="obsm_nope_0")
+
+
 def test_h5ad_obsm_x_spatial(tmp_path: Path) -> None:
     f = _h5ad(tmp_path / "a.h5ad", obsm={"X_spatial": np.array([[1.0, 3.0], [2.0, 4.0]])})
     sdata = cell_table(f, unit="um")

@@ -808,6 +808,14 @@ def _read_h5ad(
             obs["barcode_deposited"] = deposited.to_numpy()
         joined, n_unmatched = _join_coordinates(obs.index, coords, path.name, coordinates.name, allow_missing)
         obs = pd.concat([obs.drop(columns=joined.columns.intersection(obs.columns)), joined], axis=1)
+    elif (mx := re.fullmatch(r"obsm_(\w+)_(\d+)", x)) and (my := re.fullmatch(r"obsm_(\w+)_(\d+)", y)) and x not in obs:
+        # explicit obsm columns (GSE251926 Open-ST: obsm["spatial"] holds (row, col), so x is column 1)
+        for m in (mx, my):
+            if m.group(1) not in adata.obsm:
+                raise ValueError(f"{path.name} has no obsm[{m.group(1)!r}]; available: {list(adata.obsm.keys())}.")
+        obs[x] = np.asarray(adata.obsm[mx.group(1)])[:, int(mx.group(2))]
+        obs[y] = np.asarray(adata.obsm[my.group(1)])[:, int(my.group(2))]
+        labels = {x: f"obsm:{mx.group(1)}[{mx.group(2)}]", y: f"obsm:{my.group(1)}[{my.group(2)}]"}
     elif (x in obs.columns) != (y in obs.columns):
         raise ValueError(
             f"Only one of the coordinate columns {x!r} / {y!r} is in obs of {path.name}; "
@@ -968,7 +976,8 @@ def cell_table(
         ``"layers/<name>"`` reads ``layers[<name>]`` (also a layer named ``raw``) and any other value reads
         ``layers[layer]``. There is no automatic fallback. Only ``obs`` and ``var`` are
         kept; ``obsm`` is used only as a coordinate source (``spatial`` or ``X_spatial``) when ``x`` / ``y`` are
-        not in ``obs`` and no ``coordinates`` file is given. The values are then added to ``obs`` as
+        not in ``obs`` and no ``coordinates`` file is given (``x="obsm_spatial_1", y="obsm_spatial_0"`` names the columns;
+        otherwise column 0 is x). The values are then added to ``obs`` as
         ``obsm_<key>_0`` and ``obsm_<key>_1``, and recorded in ``uns`` as ``obsm:<key>[0]`` and ``obsm:<key>[1]``.
         Only valid for ``.h5ad`` input.
     cell_radius
