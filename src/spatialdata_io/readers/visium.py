@@ -51,6 +51,7 @@ def visium(
     min_barcode_match: float = 1.0,
     array_reference: str | Path | None = None,
     barcode_coordinates: str | Path | None = None,
+    whole_slide: bool = False,
     loupe_alignment: str | Path | None = None,
     imread_kwargs: Mapping[str, Any] = MappingProxyType({}),
     image_models_kwargs: Mapping[str, Any] = MappingProxyType({}),
@@ -136,6 +137,10 @@ def visium(
         (after ``barcode_rule`` and without the ``-1`` suffix) must give each the same position, else this raises.
         Coordinates are µm in the array frame, whose orientation relative to the tissue is unknown; there are no
         images. Recorded in each table's ``uns["spatialdata_io"]["positions_from_barcodes"]``.
+    whole_slide
+        With ``barcode_coordinates``: the counts hold every spot of the slide and no in-tissue call was deposited, so
+        all spots are kept and there is no ``in_tissue`` information (recorded as such). Without it, counts that hold
+        every spot are refused as a raw matrix.
     loupe_alignment
         With ``barcode_coordinates`` and ``fullres_image_file``: a Loupe Browser manual alignment json (``.json`` or
         ``.json.gz``) giving each array position's pixel position in that image. The spots are placed in the image only
@@ -221,7 +226,9 @@ def visium(
             (path / "spatial" / f).exists() for f in (VisiumKeys.SPOTS_FILE_1, VisiumKeys.SPOTS_FILE_2)
         ):
             raise ValueError(f"{path} has tissue_positions; `barcode_coordinates` is for a deposit without them.")
-        coords, from_barcodes = _barcode_positions(adata.obs_names, Path(barcode_coordinates), barcode_rule)
+        coords, from_barcodes = _barcode_positions(
+            adata.obs_names, Path(barcode_coordinates), barcode_rule, whole_slide=whole_slide
+        )
         if loupe_alignment is not None:
             assert fullres_image_file is not None
             placed, from_barcodes["loupe_alignment"] = _loupe_alignment(
@@ -539,7 +546,7 @@ def _read_tissue_positions(file: Path) -> pd.DataFrame:
 
 
 def _barcode_positions(
-    deposited: pd.Index, folder: Path, rule: Mapping[str, str] | None
+    deposited: pd.Index, folder: Path, rule: Mapping[str, str] | None, *, whole_slide: bool = False
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """The ``tissue_positions`` columns of the counts barcodes, from Space Ranger's slide barcode lists in ``folder``.
 
@@ -563,7 +570,7 @@ def _barcode_positions(
         raise ValueError(
             f"no single slide family holds all {len(key)} barcodes (lists holding them all: {sorted(hits) or 'none'})."
         )
-    if key.nunique() == slide_spots:  # in_tissue is the matrix's barcodes, so a whole-slide (raw) matrix can't be used
+    if key.nunique() == slide_spots and not whole_slide:  # in_tissue is the matrix's barcodes: a raw matrix can't be
         raise ValueError(f"the counts hold all {slide_spots} spots of the slide: a raw matrix, not the tissue spots.")
     col, row = positions[0][:, 0], positions[0][:, 1]
     coords = pd.DataFrame(
@@ -579,7 +586,9 @@ def _barcode_positions(
         "whitelists": sorted(hits),
         "folder": str(folder),
         "frame": "array, orientation vs tissue unknown",
-        "in_tissue": "filtered matrix (assumed spaceranger call)",
+        "in_tissue": "not deposited (whole slide): every spot kept"
+        if whole_slide
+        else "filtered matrix (assumed spaceranger call)",
     }
     return coords, record
 
