@@ -44,7 +44,7 @@ VIZGEN_METADATA_COLUMNS: tuple[str, ...] = (
     "EntityID",
 )
 
-_UNITS = ("um", "mm", "px")
+_UNITS = ("um", "mm", "px", "unknown")
 _DEFAULT_RADIUS_UM = 5.0
 _REGION_KEY = "region"
 _INSTANCE_KEY = "cell_id"
@@ -70,8 +70,11 @@ def _read_delimited(path: str | Path, skiprows: int = 0, **kwargs: Any) -> pd.Da
 
 
 def _transformation(unit: str, pixel_size: float | None) -> tuple[BaseTransformation, float]:
-    """Return the transformation to ``global`` (µm) and the µm per coordinate unit."""
-    if unit == "um":
+    """Return the transformation to ``global`` (µm) and the µm per coordinate unit.
+
+    ``"unknown"``: ``global`` holds the deposit's own coordinates (``Identity``), with no µm scale.
+    """
+    if unit in ("um", "unknown"):
         return Identity(), 1.0
     factor = 1000.0 if unit == "mm" else float(pixel_size)  # type: ignore[arg-type]
     return Scale([factor, factor], axes=("x", "y")), factor
@@ -88,7 +91,12 @@ def _positive(obs: pd.DataFrame, column: str) -> np.ndarray:
 
 
 def _resolve_radius(
-    obs: pd.DataFrame, unit: str, cell_radius: float | None, area_column: str | None, factor: float
+    obs: pd.DataFrame,
+    unit: str,
+    cell_radius: float | None,
+    area_column: str | None,
+    factor: float,
+    coords: np.ndarray | None = None,
 ) -> tuple[str, float | np.ndarray]:
     if cell_radius is not None and area_column is not None:
         raise ValueError("Pass cell_radius or area_column, not both.")
@@ -105,6 +113,12 @@ def _resolve_radius(
         if "area" in obs.columns:
             area = _positive(obs, "area")
             return "derived:area", np.sqrt(area / np.pi)
+    if unit == "unknown" and coords is not None and len(coords) > 1:
+        # no µm, so no 5 µm default: half the median distance to the nearest other cell, in the deposit's own unit
+        from scipy.spatial import cKDTree
+
+        distance, _ = cKDTree(coords).query(coords, k=2)
+        return "derived:half_median_nearest_neighbour", float(np.median(distance[:, 1])) / 2
     return "default", _DEFAULT_RADIUS_UM
 
 
@@ -235,7 +249,9 @@ def _build(
     # the string ids stay the index; an index named like the id column ("cell_id") clashes with the instance key on write
     obs.index.name = None
     transformation, factor = _transformation(unit, pixel_size)
-    source, radius_um = _resolve_radius(obs, unit, cell_radius, area_column, factor)
+    source, radius_um = _resolve_radius(
+        obs, unit, cell_radius, area_column, factor, obs[[x, y]].to_numpy(dtype=float)
+    )
 
     var_frame = var.copy() if var is not None else pd.DataFrame(index=var_names)
     if FEATURE_TYPES not in var_frame:
@@ -277,6 +293,7 @@ def _build(
             "median": float(np.median(radius_um)),
             "min": float(np.min(radius_um)),
             "max": float(np.max(radius_um)),
+            **({"unit": "deposit's own (unknown)"} if unit == "unknown" else {}),  # else µm
         },
         "x_dtype": x_dtype,
         "integer_counts": integer,
@@ -839,7 +856,7 @@ def cell_table(
     counts: str | Path,
     coordinates: str | Path | None = None,
     *,
-    unit: Literal["um", "mm", "px"],
+    unit: Literal["um", "mm", "px", "unknown"],
     pixel_size: float | None = None,
     x: str = "center_x",
     y: str = "center_y",
@@ -890,9 +907,11 @@ def cell_table(
         the counts (ids compared as strings); all other columns go to ``obs``. Counts cells without
         coordinates raise; coordinate rows without counts are dropped (a warning is logged above 10%).
     unit
-        Unit of the coordinate columns: ``"um"``, ``"mm"`` or ``"px"``. Required, never inferred. The
-        values are kept as deposited; the ``global`` coordinate system is in µm via a ``Scale``
-        transformation (``Identity`` for ``"um"``).
+        Unit of the coordinate columns: ``"um"``, ``"mm"``, ``"px"`` or ``"unknown"``. Required, never inferred.
+        The values are kept as deposited; the ``global`` coordinate system is in µm via a ``Scale``
+        transformation (``Identity`` for ``"um"``). ``"unknown"`` (no stated unit, no decisive scale check):
+        ``global`` holds the deposit's own coordinates with no µm scale, and the circle radius (without
+        `cell_radius` or `area_column`) is half the median nearest-neighbour distance in that unit.
     pixel_size
         Micrometres per pixel. Required for ``unit="px"``.
     pixel_size_source
@@ -1031,6 +1050,8 @@ def cell_table(
         raise ValueError(f"unit must be one of {_UNITS}, got {unit!r}.")
     if unit == "px" and pixel_size is None:
         raise ValueError("unit='px' requires pixel_size (micrometres per pixel).")
+    if unit == "unknown" and (pixel_size is not None or spacing_um is not None):
+        raise ValueError("unit='unknown' takes no pixel_size or spacing_um: the coordinates have no µm scale.")
     counts = Path(counts)
     name = counts.name.lower()
     n_unmatched = 0

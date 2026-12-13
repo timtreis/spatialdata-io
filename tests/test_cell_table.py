@@ -59,6 +59,17 @@ def test_wide_csv_basic(csv: Path) -> None:
     assert set(table.obs["region"]) == {"cells"}
 
 
+def test_unit_unknown_keeps_native_coordinates(csv: Path) -> None:
+    # Tim 2026-12-13: no stated unit and no decisive scale check -> native coordinates, no µm, flagged
+    sdata = cell_table(csv, unit="unknown")
+    assert isinstance(get_transformation(sdata["cells"], "global"), Identity)
+    assert list(sdata["cells"].geometry.x) == [10.5, 30.0, 50.25]
+    uns = sdata.tables["table"].uns["spatialdata_io"]
+    assert uns["coordinates"]["unit"] == "unknown" and uns["radius"]["source"] == "derived:half_median_nearest_neighbour"
+    with pytest.raises(ValueError, match="takes no pixel_size"):
+        cell_table(csv, unit="unknown", pixel_size=0.1)
+
+
 def test_unit_mm_scale(csv: Path) -> None:
     sdata = cell_table(csv, unit="mm")
     tf = get_transformation(sdata["cells"], "global")
