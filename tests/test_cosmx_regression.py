@@ -2381,6 +2381,16 @@ def test_metadata_with_only_atomx_cell_column(tmp_path):
     assert meta["cell"].tolist() == ["c_1_1_1", "c_1_1_2"]
 
 
+def test_metadata_row_names_are_kept(tmp_path):
+    # GSM8021353: R write.csv row names in an unnamed first column
+    from spatialdata_io.readers.cosmx._io import _read_metadata_polars
+
+    p = tmp_path / "m_metadata_file.csv"
+    p.write_text('"","fov","cell_ID","Area"\n"TMA_26_1",26,1,10\n"TMA_26_2",26,2,12\n')
+    meta = _read_metadata_polars(p)
+    assert meta["row_name"].tolist() == ["TMA_26_1", "TMA_26_2"]
+
+
 def test_tx_csv_with_sorted_high_cardinality_column_streams_to_parquet(tmp_path: Path) -> None:
     import gzip
 

@@ -488,8 +488,13 @@ def _read_metadata_polars(
     meta_path: Path,
     n_rows: int | None = None,
 ) -> pd.DataFrame:
-    lf = pl.read_csv(meta_path, n_rows=n_rows, infer_schema_length=n_rows).drop("", strict=False).lazy()
+    lf = pl.read_csv(meta_path, n_rows=n_rows, infer_schema_length=n_rows).lazy()
     schema = lf.collect_schema()
+    if "" in schema:  # an R write.csv row-name column (GSM8021353: "TMA_B_9_26_1"), kept, never dropped
+        if "row_name" in schema:
+            raise ValueError(f"{meta_path.name}: an unnamed column beside a row_name column")
+        lf = lf.rename({"": "row_name"})
+        schema = lf.collect_schema()
     # Some exports carry only the AtoMx string id (as `cell_ID`, or as `cell` with no cell_ID at all).
     id_col = next((c for c in ("cell_ID", "cell_id", "cell") if c in schema), None)
     if id_col is None:
