@@ -586,6 +586,24 @@ def place_local_in_fov_grid(
 # ---------------------------------------------------------------------------
 
 
+def _degenerate_polygons(pdf: pd.DataFrame, rows: list[int]) -> dict[str, Any]:
+    """Polygons that are no shape (GSM9539188: 1-2 vertices, 3 collinear), as flat arrays storable in attrs.
+
+    ``cells`` is ``<fov>_<cell_ID>`` per polygon; the vertices are the deposited local px, ``n_vertices`` per polygon.
+    """
+    sub = pdf.iloc[rows]
+    vx = [pd.to_numeric(pd.Series(v), errors="coerce").to_numpy(float) for v in sub["vx_local"]]
+    vy = [pd.to_numeric(pd.Series(v), errors="coerce").to_numpy(float) for v in sub["vy_local"]]
+    return {
+        "n": len(rows),
+        "cells": [f"{f}_{c}" for f, c in zip(sub["fov"], sub["cell_ID"], strict=True)],
+        "n_vertices": [len(v) for v in vx],
+        # attrs are JSON: a vertex that is no number is null
+        "vertex_x_local_px": [None if math.isnan(v) else v for v in np.concatenate(vx).tolist()] if vx else [],
+        "vertex_y_local_px": [None if math.isnan(v) else v for v in np.concatenate(vy).tolist()] if vy else [],
+    }
+
+
 def _read_polygons_csv(
     csv_path: Path,
     *,
@@ -654,8 +672,9 @@ def _read_polygons_csv(
 
     geoms: list[sgeom.Polygon | None] = []
     bad = 0
+    bad_rows: list[int] = []
 
-    for fov, vx_local, vy_local in zip(pdf["fov"], pdf["vx_local"], pdf["vy_local"], strict=False):
+    for row, (fov, vx_local, vy_local) in enumerate(zip(pdf["fov"], pdf["vx_local"], pdf["vy_local"], strict=False)):
         if fov not in x_off:
             raise KeyError(f"FOV {fov} in polygons has no entry in fov_locs")
 
@@ -690,6 +709,7 @@ def _read_polygons_csv(
         if len({(round(x, 6), round(y, 6)) for x, y in pts}) < 3:
             geoms.append(None)
             bad += 1
+            bad_rows.append(row)
             continue
 
         if pts[0] != pts[-1]:
@@ -699,13 +719,24 @@ def _read_polygons_csv(
         if not poly.is_valid or poly.is_empty:
             geoms.append(None)
             bad += 1
+            bad_rows.append(row)
         else:
             geoms.append(poly)
 
     pdf["geometry"] = cast("list[Any]", geoms)
+    degenerate = _degenerate_polygons(pdf, bad_rows) if bad else None
     if bad:
-        logger.warning("%s: skipped %d malformed polygon(s).", csv_path.name, bad)
+        logger.warning(
+            "%s: %d polygon(s) with under 3 distinct vertices or no valid ring are no shape; their vertices are kept "
+            "in attrs['cosmx']['degenerate_polygons'].",
+            csv_path.name,
+            bad,
+        )
     pdf = pdf.dropna(subset=["geometry"]).reset_index(drop=True)
+    if degenerate is not None:
+        cells = {f"{f}_{c}" for f, c in zip(pdf["fov"], pdf["cell_ID"], strict=True)}
+        degenerate["n_cells_without_polygon"] = len(set(degenerate["cells"]) - cells)
+        pdf.attrs["degenerate_polygons"] = degenerate
 
     # Merge multi-polygon cells: a cell with multiple polygon_index values
     # must become a single MultiPolygon row to avoid duplicate global_cell_id.

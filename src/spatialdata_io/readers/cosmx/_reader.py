@@ -370,6 +370,7 @@ class CosMxDatasetReader:
 
         # Polygon cache and origin (set lazily by _get_polygons)
         self._poly_df: pd.DataFrame | None = None
+        self._degenerate_polygons: dict[str, Any] | None = None
         self._origin_x: float | None = None
         self._origin_y: float | None = None
 
@@ -397,6 +398,7 @@ class CosMxDatasetReader:
             use_polars=True,
             fov_height=self._fov_height,
         )
+        self._degenerate_polygons = poly_df.attrs.get("degenerate_polygons")
         poly_df["global_cell_id"] = self.global_cell_id(poly_df)
 
         # Compute origin from actual polygon bounds
@@ -752,12 +754,10 @@ class CosMxDatasetReader:
         ox, oy = cast(float, self._origin_x), cast(float, self._origin_y)  # set by _get_polygons()
         gdf = gpd.GeoDataFrame(poly_df.copy(), geometry="geometry").set_index("global_cell_id", drop=False)
 
-        return {
-            _element_name("cells_polygons", self.fovs): ShapesModel.parse(
-                gdf,
-                transformations={"global": _translation_transform(ox, oy)},
-            )
-        }
+        shapes = ShapesModel.parse(gdf, transformations={"global": _translation_transform(ox, oy)})
+        if self._degenerate_polygons:  # persisted by _assemble_sdata
+            shapes.attrs["cosmx_degenerate_polygons"] = self._degenerate_polygons
+        return {_element_name("cells_polygons", self.fovs): shapes}
 
     # -- Build FOV box shapes --
 
@@ -1704,6 +1704,8 @@ def _assemble_sdata(
         nm: p.attrs.pop("cosmx_columns_renamed") for nm, p in points.items() if "cosmx_columns_renamed" in p.attrs
     }
     unparseable = {nm: p.attrs.pop("cosmx_unparseable") for nm, p in points.items() if "cosmx_unparseable" in p.attrs}
+    key = "cosmx_degenerate_polygons"
+    degenerate = {nm: s.attrs.pop(key) for nm, s in shapes.items() if key in s.attrs}
     sdata.attrs["cosmx"] = {
         **_pixel_size_um(dataset, tables, pixel_size_um),
         **(fov_size_info or {"fov_size_px": None, "fov_size_source": None}),
@@ -1711,6 +1713,8 @@ def _assemble_sdata(
         **({"transcript_columns_renamed": columns_renamed} if columns_renamed else {}),
         # deposit defects: numeric cells that are no number, stored as NaN with their rows kept
         **({"transcript_unparseable_values": unparseable} if unparseable else {}),
+        # deposited polygons that are no shape (under 3 distinct vertices, no valid ring): kept, not drawn
+        **({"degenerate_polygons": degenerate} if degenerate else {}),
     }
     if sdata.attrs["cosmx"]["pixel_size_um"] is not None:
         _add_microns(sdata, sdata.attrs["cosmx"]["pixel_size_um"])

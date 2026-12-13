@@ -3081,3 +3081,23 @@ def test_a_transcript_column_lost_by_the_parser_is_refused(monkeypatch):
         _check_columns_kept(["gene", "z"], points, renamed={})
     with pytest.raises(ValueError, match="Unnamed: 0"):
         _check_columns_kept(["gene", "Unnamed: 0"], points, renamed={})
+
+
+def test_degenerate_polygons_are_kept_in_attrs(tmp_path):
+    # GSM9539188: polygons of 1-2 vertices or 3 collinear ones are no shape; their vertices are kept, not dropped
+    import pandas as pd
+
+    from spatialdata_io.readers.cosmx._io import _read_polygons_csv
+
+    rows = [(1, 1, x, y) for x, y in ((0, 0), (10, 0), (10, 10), (0, 10))]  # a square
+    rows += [(1, 2, 5, 5), (1, 2, 6, 6)]  # 2 vertices
+    rows += [(1, 3, 0, 0), (1, 3, 1, 1), (1, 3, 2, 2)]  # 3 collinear
+    p = tmp_path / "x-polygons.csv"
+    pd.DataFrame(rows, columns=["fov", "cellID", "x_local_px", "y_local_px"]).to_csv(p, index=False)
+    fov_locs = pd.DataFrame({"xmin": [0.0], "ymin": [0.0], "ymax": [100.0]}, index=pd.Index([1], name="fov"))
+    pdf = _read_polygons_csv(p, fov_locs=fov_locs, use_polars=True, fov_height=100.0)
+    assert len(pdf) == 1
+    deg = pdf.attrs["degenerate_polygons"]
+    assert (deg["n"], deg["n_cells_without_polygon"]) == (2, 2)
+    assert sorted(zip(deg["cells"], deg["n_vertices"], strict=True)) == [("1_2", 2), ("1_3", 3)]
+    assert sorted(deg["vertex_x_local_px"]) == [0.0, 1.0, 2.0, 5.0, 6.0]
