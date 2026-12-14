@@ -3101,3 +3101,24 @@ def test_degenerate_polygons_are_kept_in_attrs(tmp_path):
     assert (deg["n"], deg["n_cells_without_polygon"]) == (2, 2)
     assert sorted(zip(deg["cells"], deg["n_vertices"], strict=True)) == [("1_2", 2), ("1_3", 3)]
     assert sorted(deg["vertex_x_local_px"]) == [0.0, 1.0, 2.0, 5.0, 6.0]
+
+
+def test_px_mm_positions_place_local_px_as_the_export_does(tmp_path):
+    """AtoMx px + mm positions: the export's global y is Y_px - y_local (GSM9170946), not Y_px + height - y_local."""
+    from spatialdata_io.readers.cosmx._io import _read_fov_locs, place_local_in_fov_grid
+
+    pos = tmp_path / "fov_positions_file.csv"
+    pd.DataFrame(
+        {
+            "FOV": [1, 2],
+            "x_global_px": [100, 5000],
+            "y_global_px": [9000, 20000],
+            "x_global_mm": [0.0, 0.6],
+            "y_global_mm": [1.1, 2.4],
+        }
+    ).to_csv(pos, index=False)
+    locs = _read_fov_locs(pos, fov_size=(4256.0, 4256.0))
+    tx = pd.DataFrame({"fov": [1, 2, 2], "x_local_px": [10.0, 0.0, 4000.0], "y_local_px": [20.0, 0.0, 4000.0]})
+    out = place_local_in_fov_grid(tx, locs, fov_height=4256.0)
+    np.testing.assert_allclose(out["x_global_px"], [110.0, 5000.0, 9000.0])
+    np.testing.assert_allclose(out["y_global_px"], [8980.0, 20000.0, 16000.0])

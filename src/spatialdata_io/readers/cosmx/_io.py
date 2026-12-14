@@ -166,6 +166,10 @@ def _read_fov_locs(
     )
 
     # 6) add width/height (the run's FOV size, see ``_fov_size_px``) and the per-FOV flip flag
+    if not needs_extra_flip and fov_size is not None:
+        # px + mm (AtoMx): the export's own global y is Y_px - y_local, so Y_px is the FOV's far y edge
+        # (GSM9170946: tx y_global_px = Y_px - y_local within 1.4 px; ymin = Y_px put all 27 such stores 4256 px off)
+        df["ymin"] = df["ymin"].astype(float) - float(fov_size[1])
     _set_fov_extent(df, fov_size)
     df["flip_y"] = bool(needs_extra_flip)
 
