@@ -1397,13 +1397,14 @@ class TestFovSize:
 
     @pytest.mark.parametrize("pxmm", [True, False])
     def test_old_camera_cell_lands_at_its_local_px(self, sdio, tmp_path, pxmm):
-        # cell 3 sits at local (4500, 1000) of FOV 2 (x0 = 5472): a px+mm FOV mirrors y about the height 3648, so a
-        # width / height swap would put it at 5472 - 1000. Polygons and CellLabels must both land there.
+        # cell 3 sits at local (4500, 1000) of FOV 2 (x0 = 5472): a px+mm FOV's y is Y_px - y_local (Y_px = 0 here, the
+        # far y edge; GSM9170946), so a width / height swap would put it elsewhere. Polygons and CellLabels must both
+        # land there. Old-camera px+mm deposits are unverified: the 27 measured were all 4256 px FOVs.
         root = _camera_run(tmp_path / "old", 5472, 3648, _OLD_CAMERA_CELLS, pxmm=pxmm)
         sdata = sdio.cosmx(root, polygons_as_labels=False, **self._KW)
         assert sdata.attrs["cosmx"]["fov_size_px"] == [5472, 3648]
         gid = self._gid(sdata, 2, 3)
-        want = (5472 + 4500, 3648 - 1000 if pxmm else 1000)
+        want = (5472 + 4500, -1000 if pxmm else 1000)
         for x, y in (self._label_centre(sdata, gid), self._polygon_centre(sdata, gid)):
             assert abs(x - want[0]) <= 1.5 and abs(y - want[1]) <= 1.5, (x, y, want)
         assert sdata["cell_data"].n_obs == 2 * len(_OLD_CAMERA_CELLS)
@@ -1419,7 +1420,7 @@ class TestFovSize:
         assert self._boxes(sdata) == [(4256, 4256)] * 2
         x, y = self._polygon_centre(sdata, self._gid(sdata, 1, 3))
         assert abs(x - 4100) <= 1.5
-        assert abs(y - (4256 - 1000 if pxmm else 1000)) <= 1.5, y
+        assert abs(y - (-1000 if pxmm else 1000)) <= 1.5, y  # px+mm: Y_px - y_local
 
     @pytest.mark.parametrize("pxmm", [True, False])
     def test_polygon_labels_land_on_their_polygons(self, sdio, tmp_path, pxmm):
@@ -3106,6 +3107,7 @@ def test_degenerate_polygons_are_kept_in_attrs(tmp_path):
 def test_px_mm_positions_place_local_px_as_the_export_does(tmp_path):
     """AtoMx px + mm positions: the export's global y is Y_px - y_local (GSM9170946), not Y_px + height - y_local."""
     from spatialdata_io.readers.cosmx._io import _read_fov_locs, place_local_in_fov_grid
+    from spatialdata_io.readers.cosmx._orientation import _orient_fov_locs
 
     pos = tmp_path / "fov_positions_file.csv"
     pd.DataFrame(
@@ -3117,7 +3119,9 @@ def test_px_mm_positions_place_local_px_as_the_export_does(tmp_path):
             "y_global_mm": [1.1, 2.4],
         }
     ).to_csv(pos, index=False)
-    locs = _read_fov_locs(pos, fov_size=(4256.0, 4256.0))
+    # the flat-file reader reads the positions without a FOV size, then orients them with it (_reader.py)
+    locs, orientation = _orient_fov_locs(_read_fov_locs(pos), pos, [], (4256.0, 4256.0))
+    assert orientation["orientation"] == "fov_positions_px_mm"
     tx = pd.DataFrame({"fov": [1, 2, 2], "x_local_px": [10.0, 0.0, 4000.0], "y_local_px": [20.0, 0.0, 4000.0]})
     out = place_local_in_fov_grid(tx, locs, fov_height=4256.0)
     np.testing.assert_allclose(out["x_global_px"], [110.0, 5000.0, 9000.0])

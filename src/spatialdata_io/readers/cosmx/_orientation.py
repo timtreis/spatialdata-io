@@ -263,9 +263,15 @@ def _orient_fov_locs(
     """The FOV table to place with, and ``orientation`` / ``orientation_reason`` for ``sdata.attrs["cosmx"]``."""
     kind = _positions_kind(positions_file)
     if kind == "px+mm":
+        # AtoMx px + mm: the export's own global y is Y_px - y_local, so Y_px is the FOV's far y edge
+        # (GSM9170946: tx y_global_px = Y_px - y_local within 1.4 px; ymin = Y_px put all 27 such stores 4256 px off)
+        if fov_size is not None:
+            fov_locs = fov_locs.assign(ymin=fov_locs["ymin"].astype(float) - float(fov_size[1]))
         return fov_locs, {
             "orientation": "fov_positions_px_mm",
-            "orientation_reason": f"{positions_file.name} gives px and mm; FOVs placed at its px, local y flipped",
+            "orientation_reason": (
+                f"{positions_file.name} gives px and mm; FOVs placed at its px as the far y edge, local y flipped"
+            ),
         }
     if kind == "px":
         return fov_locs, {
