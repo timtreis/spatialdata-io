@@ -105,7 +105,11 @@ def _resolve_radius(
     if area_column is not None:
         if area_column not in obs.columns:
             raise ValueError(f"Missing area_column {area_column!r} in the cell metadata.")
-        return f"derived:{area_column}", factor * np.sqrt(_positive(obs, area_column) / np.pi)
+        area = obs[area_column].to_numpy(dtype=float)
+        if not np.any(area > 0):
+            _positive(obs, area_column)  # raises: no cell has an area
+        # a cell without an area (GSE227044 Baysor: 1-3 transcripts, no outline) gets no circle, never a guessed size
+        return f"derived:{area_column}", factor * np.sqrt(np.where(area > 0, area, np.nan) / np.pi)
     if unit == "um":
         if "volume" in obs.columns:
             volume = _positive(obs, "volume")
@@ -274,7 +278,7 @@ def _build(
     radius = np.broadcast_to(np.asarray(radius_um) / factor, (n,))
     shapes_by_region: dict[str, Any] = {}
     for region in adata.obs[_REGION_KEY].cat.categories:
-        pos = np.flatnonzero(region_of == region)
+        pos = np.flatnonzero((region_of == region) & np.isfinite(radius))  # rows without a radius: no shape
         shapes_by_region[region] = ShapesModel.parse(
             coords[pos],
             geometry=0,
@@ -290,9 +294,14 @@ def _build(
         "coordinates": {"x": xy_labels[0], "y": xy_labels[1], "unit": unit, "pixel_size": pixel_size},
         "radius": {
             "source": source,
-            "median": float(np.median(radius_um)),
-            "min": float(np.min(radius_um)),
-            "max": float(np.max(radius_um)),
+            "median": float(np.nanmedian(radius_um)),
+            "min": float(np.nanmin(radius_um)),
+            "max": float(np.nanmax(radius_um)),
+            **(
+                {"rows_without_shape": int(k), "why": f"{area_column} absent or not positive: no circle, the row stays"}
+                if (k := int((~np.isfinite(radius)).sum()))
+                else {}
+            ),
             **({"unit": "deposit's own (unknown)"} if unit == "unknown" else {}),  # else µm
         },
         "x_dtype": x_dtype,

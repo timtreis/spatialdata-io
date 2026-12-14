@@ -274,6 +274,24 @@ def test_radius_from_area_column(tmp_path: Path) -> None:
         cell_table(path, area_column="Area.um2", **kw)
 
 
+def test_cell_without_area_keeps_its_row_but_gets_no_circle(tmp_path: Path) -> None:
+    # GSE227044 Baysor: cells of 1-3 transcripts have no area; their rows stay, no size is guessed for them
+    path = _write(tmp_path / "a.csv", ROWS, HEADER.replace("volume", "Area"))
+    df = pd.read_csv(path)
+    df.loc[1, "Area"] = np.nan
+    df.to_csv(path, index=False)
+    kw = {"unit": "px", "pixel_size": 0.5, "metadata_columns": ["Area", "center_x", "center_y"]}
+    sdata = cell_table(path, area_column="Area", **kw)
+    table = sdata.tables["table"]
+    assert table.n_obs == len(ROWS) and len(sdata["cells"]) == len(ROWS) - 1
+    assert table.obs["cell_id"].iloc[1] not in set(sdata["cells"].index)
+    assert table.uns["spatialdata_io"]["radius"]["rows_without_shape"] == 1
+    df["Area"] = np.nan
+    df.to_csv(path, index=False)
+    with pytest.raises(ValueError, match="no cell radius"):
+        cell_table(path, area_column="Area", **kw)
+
+
 def test_uns_metadata(csv: Path) -> None:
     uns = cell_table(csv, unit="px", pixel_size=0.108).tables["table"].uns["spatialdata_io"]
     assert uns["reader"] == "cell_table"
