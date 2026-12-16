@@ -58,6 +58,7 @@ from ._discovery import (
     _set_up_cosmx_dataset_for_conversion,
 )
 from ._io import (
+    _ATOMX_CELL_ID,
     COSMX_FOV_SIZE_PX,
     COSMX_PIXEL_SIZE,
     UNPARSEABLE_SUFFIX,
@@ -1850,8 +1851,17 @@ def _prescan_max_cell_id(
             continue
         try:
             max_ids.append(int(val))
+            continue
         except (TypeError, ValueError):
+            pass
+        # AtoMx string ids (c_<slide>_<fov>_<cell>, GSM9170946): the read derives cell_ID from them, so must the max
+        cell = pl.col(id_col).cast(pl.Utf8).str.extract(_ATOMX_CELL_ID, 3).cast(pl.Int64)
+        bad = (cell.is_null() & pl.col(id_col).is_not_null()).sum().alias("bad")
+        bad, top = lf.select(bad, cell.max().alias("top")).collect().row(0)
+        if bad or top is None:
             logger.warning("Non-integer %s in %s (max %r) — skipping for max cell_ID.", id_col, path, val)
+        else:
+            max_ids.append(int(top))
 
     if max_ids:
         reader.max_cell_id = max(max_ids)

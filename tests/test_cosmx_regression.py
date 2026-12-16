@@ -632,6 +632,25 @@ class TestGlobalCellId:
         _prescan_max_cell_id(reader, FakeDataset(), fov_set=None)
         assert reader.max_cell_id == 9
 
+    def test_prescan_reads_atomx_only_cell_id(self, tmp_path):
+        """A metadata file with only the AtoMx string ``cell_id`` (GSM9170946) counts by its numeric cell part."""
+        from spatialdata_io.readers.cosmx._reader import _prescan_max_cell_id
+
+        meta_csv = tmp_path / "meta.csv"
+        meta_csv.write_text("fov,Area,cell_id\n9,10,c_1_9_99\n9,12,c_1_9_120\n")
+
+        class FakeDataset:
+            polygons_file = None
+            exprMat_file = None
+            metadata_file = meta_csv
+
+        class FakeReader:
+            max_cell_id = None
+
+        reader = FakeReader()
+        _prescan_max_cell_id(reader, FakeDataset(), fov_set=None)
+        assert reader.max_cell_id == 120  # numeric, not the string max 'c_1_9_99'
+
     def test_prescan_matches_aliased_id_and_fov_columns(self, tmp_path):
         """The pre-scan must honour the same column aliases as the header
         canonicaliser. A polygon CSV using ``object_id``/``roi`` (instead of
