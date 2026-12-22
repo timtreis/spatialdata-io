@@ -627,6 +627,13 @@ class CosMxDatasetReader:
         if {"x_local_px", "y_local_px", "fov"}.issubset(df.columns):
             # the placement overwrites the deposited positions: kept under another name
             df = df.assign(**{f"{c}_deposited": df[c] for c in ("x_global_px", "y_global_px") if c in df.columns})
+            fovs = df["fov"].unique()
+            fovs = {int(f) for f in (fovs.compute() if hasattr(fovs, "compute") else fovs).tolist()}
+            if missing := sorted(fovs - {int(f) for f in self.fov_locs.index}):
+                raise ValueError(
+                    f"[transcripts] FOV(s) {missing[:10]} hold transcripts but have no FOV position (they would get "
+                    "NaN x/y)."
+                )
             return place_local_in_fov_grid(df, self.fov_locs, fov_height=self._fov_height)
         logger.warning(
             "[transcripts] No local px columns found — using raw global "

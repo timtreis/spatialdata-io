@@ -3145,3 +3145,20 @@ def test_px_mm_positions_place_local_px_as_the_export_does(tmp_path):
     out = place_local_in_fov_grid(tx, locs, fov_height=4256.0)
     np.testing.assert_allclose(out["x_global_px"], [110.0, 5000.0, 9000.0])
     np.testing.assert_allclose(out["y_global_px"], [8980.0, 20000.0, 16000.0])
+
+
+def test_transcripts_in_a_fov_without_position_are_refused():
+    """Audit item 3: a transcript FOV missing from the FOV table must raise, not get NaN coordinates."""
+    from types import SimpleNamespace
+
+    import dask.dataframe as dd
+
+    from spatialdata_io.readers.cosmx._reader import CosMxDatasetReader
+
+    locs = pd.DataFrame({"xmin": [0.0, 100.0], "ymin": [0.0, 0.0], "flip_y": [True, True]}, index=[1, 2])
+    df = dd.from_pandas(pd.DataFrame({"fov": [1, 2, 3], "x_local_px": [1.0, 2, 3], "y_local_px": [1.0, 2, 3]}), npartitions=1)
+    fake = SimpleNamespace(fov_locs=locs, _fov_height=50)
+    with pytest.raises(ValueError, match=r"FOV\(s\) \[3\]"):
+        CosMxDatasetReader._place_transcripts(fake, df)
+    placed = CosMxDatasetReader._place_transcripts(fake, df[df["fov"] < 3]).compute()
+    assert placed[["x_global_px", "y_global_px"]].notna().all().all()
