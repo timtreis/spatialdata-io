@@ -385,6 +385,23 @@ def from_legacy_anndata(
     if SPATIAL in adata.obsm:
         xy = adata.obsm[SPATIAL]
         radius = spot_diameter_fullres / 2
+        # A Visium v1/v2 spot is a physical 55 µm circle, sized by the array pitch as the visium reader does; the
+        # spot_diameter_fullres scale factor is a display estimate and is not used for it (sddb rule).
+        visium_chem = _is_visium_spot_library(adata.uns.get(SPATIAL, {}))
+        on_array = False
+        n_libraries = sum(isinstance(v, Mapping) for v in adata.uns.get(SPATIAL, {}).values())
+        if n_libraries == 1 and {"array_col", "array_row"} <= set(adata.obs.columns):  # one image frame
+            from spatialdata_io.readers.visium import _SPOT_DIAMETER_UM, _px_per_um
+
+            cols = adata.obs[["array_col", "array_row"]].to_numpy(float)
+            try:
+                radius = _SPOT_DIAMETER_UM / 2 * _px_per_um(cols, np.asarray(xy, dtype=float))
+                on_array = True
+            except ValueError:
+                if visium_chem:
+                    raise
+        elif visium_chem:
+            raise ValueError("A Visium library needs obs['array_col'] and obs['array_row'] to size its 55 µm spots.")
         shapes[REGION] = ShapesModel.parse(xy, geometry=0, radius=radius, transformations=shapes_transformations)
 
         # link the shapes to the table
@@ -396,7 +413,7 @@ def from_legacy_anndata(
         new_table.obs[REGION_KEY] = new_table.obs[REGION_KEY].astype("category")
         new_table.obs[INSTANCE_KEY] = shapes[REGION].index.values
         new_table = TableModel.parse(new_table, region=REGION, region_key=REGION_KEY, instance_key=INSTANCE_KEY)
-        if _is_visium_spot_library(adata.uns.get(SPATIAL, {})):
+        if on_array or visium_chem:
             _set_observation_unit(new_table, None, 55)  # Visium spots are 55 µm by design; the scale factors give no µm
             _add_gene_id_and_genome(new_table)  # as the visium reader
     else:

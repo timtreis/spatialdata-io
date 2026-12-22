@@ -85,7 +85,7 @@ def test_bidirectional_conversion(name: BlobsTypes, include_images: bool) -> Non
     idempotency_check_from_anndata(adata0, include_images=include_images)
 
 
-def _two_library_adata() -> AnnData:
+def _two_library_adata(on_array: bool = False) -> AnnData:
     rng = np.random.default_rng(0)
     n_obs = {"A": 3, "B": 5}
     library = np.repeat(list(n_obs), list(n_obs.values()))
@@ -94,6 +94,11 @@ def _two_library_adata() -> AnnData:
         obs=pd.DataFrame({"sample": pd.Categorical(library)}, index=[f"spot{i}" for i in range(len(library))]),
     )
     adata.obsm["spatial"] = rng.uniform(0, 100, size=(len(library), 2))
+    if on_array:  # a Visium lattice at 10 px per array column (50 µm): 0.2 px per µm
+        row = np.arange(len(library)) // 3
+        col = 2 * (np.arange(len(library)) % 3) + row % 2
+        adata.obs["array_row"], adata.obs["array_col"] = row, col
+        adata.obsm["spatial"] = np.column_stack([col * 10.0, row * 10.0 * np.sqrt(3)])
     adata.uns["spatial"] = {
         lib: {
             "images": {"hires": np.full((20, 30, 3), i, dtype=np.uint8)},
@@ -147,7 +152,7 @@ def test_from_legacy_anndata_library_id_errors() -> None:
 
 
 def test_from_legacy_anndata_observation_unit() -> None:
-    adata = _two_library_adata()
+    adata = _two_library_adata(on_array=True)
     for lib in adata.uns["spatial"].values():
         lib["metadata"] = {"chemistry_description": "Spatial 3' v1", "software_version": "spaceranger-1.3.0"}
     adata.var["gene_ids"] = [f"ENSG{i:011d}.1" for i in range(adata.n_vars)]
@@ -157,15 +162,26 @@ def test_from_legacy_anndata_observation_unit() -> None:
     assert table.var["gene_id"].iloc[0] == "ENSG00000000000" and set(table.var["genome_ref"]) == {"human"}
     # two libraries mixed, or no chemistry stated: the unit stays unset
     assert "spatialdata_io" not in from_legacy_anndata(adata).tables["table"].uns
-    plain = _two_library_adata()
+    plain = _two_library_adata()  # no array positions, no chemistry: not a Visium library
     assert "spatialdata_io" not in from_legacy_anndata(plain, library_id="A", library_key="sample").tables["table"].uns
 
 
 def test_from_legacy_anndata_skips_non_library_entries() -> None:
     # CELLxGENE (schema 5+) stores a bool flag next to the library in uns['spatial']
-    adata = _two_library_adata()
+    adata = _two_library_adata(on_array=True)
     adata.uns["spatial"] = {"is_single": np.True_, "A": adata.uns["spatial"]["A"]}
     adata.uns["spatial"]["A"]["metadata"] = {"chemistry_description": "Spatial 3' v1"}
     sdata = from_legacy_anndata(adata)
     assert list(sdata.images) == ["A_hires"]
     assert sdata.tables["table"].uns["spatialdata_io"]["observation_unit"] == "spot_or_bin"
+
+
+def test_from_legacy_anndata_visium_radius_from_array_pitch() -> None:
+    """The circle is the physical 55 µm spot from the array pitch, whatever spot_diameter_fullres says."""
+    adata = _two_library_adata(on_array=True)
+    shapes = from_legacy_anndata(adata, library_id="B", library_key="sample")["locations"]
+    np.testing.assert_allclose(shapes["radius"], 27.5 * 0.2)  # not spot_diameter_fullres / 2 = 10
+    plain = _two_library_adata()
+    plain.uns["spatial"]["A"]["metadata"] = {"chemistry_description": "Spatial 3' v1"}
+    with pytest.raises(ValueError, match="array_col"):
+        from_legacy_anndata(plain, library_id="A", library_key="sample")
