@@ -486,6 +486,7 @@ class CosMxDatasetReader:
         """Read morphology (and optionally protein) images."""
         if self.dataset.morphology_2d_dir is None:
             return {}
+        _refuse_raster("morphology images", self.dataset.morphology_2d_dir)
 
         images_dir = self.dataset.morphology_2d_dir
         morphology_coords = _get_cosmx_morphology_coords(images_dir)
@@ -822,10 +823,12 @@ class CosMxDatasetReader:
 
         # --- Path 2: flat CellLabels directory ---
         if self.dataset.cell_labels_dir is not None:
+            _refuse_raster("CellLabels", self.dataset.cell_labels_dir)
             return self._labels_from_cell_labels_dir()
 
         # --- Path 3: legacy CellStatsDir ---
         if self.dataset.cell_stats_dir is not None:
+            _refuse_raster("CellLabels", self.dataset.cell_stats_dir)
             return self._labels_from_cell_stats_dir()
 
         return {}, set()
@@ -1529,6 +1532,24 @@ def _local_px_max(datasets: list[CosMxDataset]) -> tuple[tuple[float, float], li
         if xs:
             return (max(xs), max(ys)), used
     return None
+
+
+# The raster code stays tested (tests switch this on); production reads refuse until the audit items are fixed.
+ALLOW_UNVERIFIED_RASTERS = False
+
+
+def _refuse_raster(what: str, where: Path) -> None:
+    """Refuse a stitched raster read until its placement is fixed (sddb io audit 2026-12-22, items 1, 2, 14, 16).
+
+    The stitched image can sit offset from polygons and transcripts, and images and CellLabels are flipped by
+    different rules; no published record has either, so a read stops here instead of storing a misplaced raster.
+    """
+    if ALLOW_UNVERIFIED_RASTERS:
+        return
+    raise NotImplementedError(
+        f"CosMx {what} ({where.name}) are not read in this build: their placement against polygons and "
+        "transcripts is not verified (sddb io audit items 1, 2, 14, 16). Pass read_images=False / read_labels=False."
+    )
 
 
 # a FOV size from the local px maxima: only a lower bound, used for the FOV boxes and nothing else

@@ -192,6 +192,7 @@ addopts = [
 # `spatialdata.testing` pull in, which strict marker checking would otherwise reject
 markers = [
   "array_api",
+  "cosmx_raster_guard",
   "gpu",
   "skip_with_pyarrow_strings",
   "slow",

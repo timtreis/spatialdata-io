@@ -3176,3 +3176,13 @@ def test_transcripts_in_a_fov_without_position_are_refused():
         CosMxDatasetReader._place_transcripts(fake, df)
     placed = CosMxDatasetReader._place_transcripts(fake, df[df["fov"] < 3]).compute()
     assert placed[["x_global_px", "y_global_px"]].notna().all().all()
+
+
+@pytest.mark.cosmx_raster_guard
+def test_raster_reads_are_refused(fixture_a):
+    """Audit items 1, 2, 14, 16: image and CellLabels reads stop until their placement is fixed."""
+    from spatialdata_io import cosmx
+
+    with pytest.raises(NotImplementedError, match="not read in this build"):
+        cosmx(fixture_a, read_labels=False, read_polygons=False, read_transcripts=False)
+    cosmx(fixture_a, read_images=False, read_labels=False, read_transcripts=False)  # tables and polygons still read
