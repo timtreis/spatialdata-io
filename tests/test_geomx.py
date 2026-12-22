@@ -631,3 +631,18 @@ def test_an_annotation_dataframe_works_like_a_file_and_na_coordinates_mean_none(
     bad = ann.assign(roi_x=["122.352", "left"])
     with pytest.raises(ValueError):
         geomx(counts=files["counts"], annotation=bad, aoi_id="AOI", x="roi_x", y="roi_y")
+
+
+def test_zero_padded_aoi_ids_join(tmp_path):
+    """Audit item 10: "001" in the annotation must stay "001" and join; no match at all raises."""
+    from spatialdata_io.readers.geomx import _join_annotation, _read_annotation
+
+    p = tmp_path / "ann.csv"
+    p.write_text("Sample_ID,roi,area\n001,1,10.5\n002,2,11.0\n")
+    ann = _read_annotation(p, 0, {})
+    assert ann["Sample_ID"].tolist() == ["001", "002"] and ann["area"].dtype.kind == "f"
+    obs = pd.DataFrame(index=["001", "002"])
+    out, _, join = _join_annotation(obs, ann, None)
+    assert join["n_matched"] == 2 and out["roi"].tolist() == [1, 2]
+    with pytest.raises(ValueError, match="No annotation row matches"):
+        _join_annotation(pd.DataFrame(index=["A", "B"]), ann, None)

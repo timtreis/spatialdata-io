@@ -622,7 +622,14 @@ def _read_annotation(path: Path, sheet: str | int, meta: dict[str, Any]) -> pd.D
         start = next(i for i, line in enumerate(lines) if line.startswith("Annotations"))
         meta["worksheet_header"] = [line for line in lines[:start] if line.strip()]
         return pd.read_csv(path, sep="\t", skiprows=start + 1, dtype=str, keep_default_na=False).replace("", np.nan)
-    return _read_table(path, sheet, None, ".")
+    ann = _read_table(path, sheet, None, ".")
+    text = _read_table(path, sheet, None, ".", dtype=str, keep_default_na=False)
+    # a column parsed as numbers that loses its text (zero-padded AOI ids such as "001") keeps the text
+    for c in ann.columns:
+        if pd.api.types.is_numeric_dtype(ann[c]) and not (ann[c].astype(str) == text[c]).all():
+            if text[c].str.fullmatch(r"0\d+").any():
+                ann[c] = text[c].replace("", np.nan)
+    return ann
 
 
 def _join_annotation(
@@ -656,6 +663,8 @@ def _join_annotation(
     taken = set(matched.to_numpy())
     unmatched = ann[~keys.isin(taken).to_numpy()].set_axis(keys[~keys.isin(taken)].to_numpy())
     join = {"aoi_id": aoi_id, "matched_on": by, "n_matched": len(matched), "n_unmatched": len(unmatched)}
+    if len(obs) and not len(matched):
+        raise ValueError(f"No annotation row matches an AOI on {aoi_id!r} (e.g. {keys.iloc[0]!r} vs {ids.iloc[0]!r}).")
     if len(matched) < len(obs):
         logger.warning(f"{len(obs) - len(matched)} AOI(s) have no annotation row.")
     return out, unmatched, join
