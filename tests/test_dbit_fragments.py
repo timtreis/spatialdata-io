@@ -115,3 +115,13 @@ def test_errors(tmp_path: Path) -> None:
         dbit_fragments(tmp_path, fragments=tmp_path / "f", genome_build="GRCh38")
     with pytest.raises(FileNotFoundError, match="tissue_positions_list"):
         dbit_fragments(tmp_path, fragments=tmp_path / "f", genome_build="hg38")
+
+
+def test_fragments_on_unknown_chromosome_names_raise(tmp_path: Path) -> None:
+    """Audit item 11: fragments named 1, 2 against chr1, chr2 tiles must raise, not give an all-zero table."""
+    root = _spatial(tmp_path)
+    frag = tmp_path / "f.tsv.gz"
+    with gzip.open(frag, "wt") as f:
+        f.write(f"1\t100\t300\t{_BARCODES[0]}-1\t3\n2\t10\t50\t{_BARCODES[1]}-1\t1\n")
+    with pytest.raises(ValueError, match="no fragment chromosome"):
+        dbit_fragments(root, fragments=frag, genome_build="hg38", pixel_width_um=50.0)

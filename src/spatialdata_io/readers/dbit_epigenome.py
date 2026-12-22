@@ -331,6 +331,7 @@ def _count_fragments(
     blocks: list[sp.csr_matrix] = []
     n_per_pixel = np.zeros(n_pix, dtype=np.int64)
     unassigned = outside = 0
+    frag_chroms: set[str] = set()
     with _open(path) as fh:
         for batch in pacsv.open_csv(fh, read_options=read, parse_options=parse, convert_options=convert):
             bc = pc.dictionary_encode(batch.column("barcode"))
@@ -341,6 +342,7 @@ def _count_fragments(
             n_per_pixel += np.bincount(pix[keep], minlength=n_pix)
             ch = pc.dictionary_encode(batch.column("chrom"))
             chrom_names = ch.dictionary.to_pylist()
+            frag_chroms.update(chrom_names)
             codes = ch.indices.to_numpy()
             rows, cols = [], []
             for site in (batch.column("start").to_numpy(), batch.column("end").to_numpy() - 1):
@@ -361,6 +363,11 @@ def _count_fragments(
                 blocks.append(sp.csr_matrix((np.ones(len(r), np.int32), (r, k)), shape=(n_pix, n_feat)))
             if len(blocks) >= _COLLAPSE_EVERY:
                 blocks = [sum(blocks[1:], blocks[0])]
+    if frag_chroms and not frag_chroms & set(by_chrom):
+        raise ValueError(
+            f"{path.name}: no fragment chromosome ({sorted(frag_chroms)[:3]}) names a feature chromosome "
+            f"({sorted(by_chrom)[:3]}); the table would be all zeros."
+        )
     if unassigned:
         logger.info(f"{path.name}: {unassigned:,} fragments of barcodes not in the positions were dropped.")
     X = sum(blocks[1:], blocks[0]) if blocks else sp.csr_matrix((n_pix, n_feat), dtype=np.int32)
