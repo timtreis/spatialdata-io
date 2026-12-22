@@ -1084,6 +1084,20 @@ class TestPolygonReading:
         assert len(pdf) > 0
         assert pdf["geometry"].apply(lambda g: g.is_valid).all()
 
+    def test_polygon_rows_follow_file_order(self, fixture_a):
+        """Audit item 4: the polygon rows come out in the file's order, the same on every read."""
+        import polars as pl
+
+        from spatialdata_io.readers.cosmx._io import _read_fov_locs, _read_polygons_csv
+
+        csv = fixture_a / "S0-polygons.csv.gz"
+        fl = _read_fov_locs(fixture_a / "S0_fov_positions_file.csv.gz", fov_size=(FOV_SIZE, FOV_SIZE))
+        reads = [_read_polygons_csv(csv, fov_locs=fl, use_polars=True)[["fov", "cell_ID"]] for _ in range(3)]
+        cols = {c.lower(): c for c in pl.read_csv(csv, n_rows=0).columns}
+        first = pl.read_csv(csv).select(cols["fov"], cols.get("cell_id", cols.get("cellid"))).unique(maintain_order=True)
+        assert all(r.equals(reads[0]) for r in reads)
+        assert reads[0].drop_duplicates().to_numpy().tolist() == first.to_numpy().tolist()
+
     def test_flip_y_still_valid(self, fixture_b):
         from spatialdata_io.readers.cosmx._io import _read_fov_locs, _read_polygons_csv
 

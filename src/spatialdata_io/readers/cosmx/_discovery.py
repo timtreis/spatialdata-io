@@ -162,7 +162,7 @@ def _scan_for_files_to_read(
     def _recurse(curr: Path, depth: int) -> None:
         if depth > max_depth:
             return
-        for child in curr.iterdir():
+        for child in sorted(curr.iterdir()):
             if child.is_file() and _is_reader_parquet_cache(child):
                 continue
             if dataset_id is not None:
@@ -256,7 +256,7 @@ def _discover_modalities(path: Path, base_id: str | None) -> dict[str, _Modality
     modality so the scanner can be scoped correctly.
     """
     modalities: dict[str, _ModalityInfo] = {}
-    expr_files = list(path.rglob("*exprMat_file.csv*"))
+    expr_files = sorted(path.rglob("*exprMat_file.csv*"))
     for f in expr_files:
         stem = f.name
         for suf in (".csv.gz", ".csv", ".gz"):

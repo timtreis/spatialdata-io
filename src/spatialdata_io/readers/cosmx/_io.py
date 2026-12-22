@@ -202,7 +202,7 @@ def _pixel_size_from_fov_positions(csv_path: Path) -> float | None:
 
 
 def _get_cosmx_morphology_coords(images_dir: Path) -> list[str]:
-    images_paths = list(images_dir.glob("*.TIF"))
+    images_paths = sorted(images_dir.glob("*.TIF"))
     if len(images_paths) == 0:
         raise FileNotFoundError(f"Expected to find images inside {images_dir}")
 
@@ -224,7 +224,7 @@ def _get_cosmx_protein_name(image_path: Path) -> str:
 
 
 def _read_protein_fov(protein_dir: Path) -> tuple[da.Array, list[str]]:
-    images_paths = list(protein_dir.rglob("*.TIF"))
+    images_paths = sorted(protein_dir.rglob("*.TIF"))
     protein_imgs = [imread(image_path) for image_path in images_paths]
     protein_imgs = [_to_float01_dtype_max(img) for img in protein_imgs]
     protein_image = da.concatenate(protein_imgs, axis=0)
@@ -234,7 +234,7 @@ def _read_protein_fov(protein_dir: Path) -> tuple[da.Array, list[str]]:
 
 def _find_matching_fov_file(images_dir: Path, fov: int) -> Path:
     pattern = re.compile(rf".*_F0*{fov}\.TIF")
-    fov_files = [file for file in images_dir.rglob("*") if pattern.match(file.name)]
+    fov_files = sorted(file for file in images_dir.rglob("*") if pattern.match(file.name))
     if len(fov_files) == 0:
         raise FileNotFoundError(f"No file matches the pattern {pattern} inside {images_dir}")
     if len(fov_files) != 1:
@@ -641,7 +641,7 @@ def _read_polygons_csv(
         if "polygon_index" not in core_cols.values():
             lf = lf.with_columns(pl.int_ranges(0, pl.len()).over(["fov", "cell_ID"]).alias("polygon_index"))
         pdf = (
-            lf.group_by(["fov", "cell_ID", "polygon_index"])
+            lf.group_by(["fov", "cell_ID", "polygon_index"], maintain_order=True)  # file order: reproducible
             .agg([pl.col("x_local").alias("vx_local"), pl.col("y_local").alias("vy_local")])
             .collect()
             .to_pandas()

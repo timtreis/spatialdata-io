@@ -239,7 +239,7 @@ def _read_stitched_image(
         canvas min over image-bearing FOVs.
     """
     tif_re = MORPH_FOV_RE
-    all_tifs = list(images_dir.glob("*.TIF"))
+    all_tifs = sorted(images_dir.glob("*.TIF"))
 
     fov_images: dict[int, da.Array] = {}
     fov_channels: dict[int, list[str]] = {}
@@ -687,7 +687,7 @@ def _find_dir(path: Path, name: str) -> Path:
     if direct.is_dir():
         return direct
 
-    paths = list(path.rglob(f"**/{name}"))
+    paths = sorted(path.rglob(f"**/{name}"))
     if len(paths) != 1:
         raise FileNotFoundError(f"Found {len(paths)} path(s) with name {name} inside {path}")
     return paths[0]
@@ -775,7 +775,7 @@ def stitch_segmentation_label_image(
     folder_re = FOV_DIR_RE
 
     fov_tiles: dict[int, da.Array] = {}
-    for sub in seg_root.iterdir():
+    for sub in sorted(seg_root.iterdir()):
         if not sub.is_dir():
             continue
         m = folder_re.match(sub.name)
