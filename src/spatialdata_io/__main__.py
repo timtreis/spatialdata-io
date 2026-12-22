@@ -776,6 +776,33 @@ def stereoseq_wrapper(
     help="Share of the counts barcodes that must be in tissue_positions, else the reader raises. [default: 1.0]",
 )
 @click.option(
+    "--array-reference",
+    type=click.Path(exists=True),
+    default=None,
+    help="CSV of barcode,array_row,array_col for the slide's barcode set; array positions are taken from it. "
+    "[default: None]",
+)
+@click.option(
+    "--barcode-coordinates",
+    type=click.Path(exists=True),
+    default=None,
+    help="Folder of Space Ranger slide barcode lists, for a deposit of the counts only (no tissue_positions). "
+    "[default: None]",
+)
+@click.option(
+    "--whole-slide",
+    type=bool,
+    default=False,
+    help="With --barcode-coordinates: the counts hold every spot and no in-tissue call was deposited. [default: False]",
+)
+@click.option(
+    "--loupe-alignment",
+    type=click.Path(exists=True),
+    default=None,
+    help="With --barcode-coordinates and --fullres-image-file: a Loupe Browser alignment json, used only if its "
+    "fiducials land on the image's. [default: None]",
+)
+@click.option(
     "--imread-kwargs",
     type=str,
     default="{}",
@@ -800,6 +827,10 @@ def visium_wrapper(
     controls: Literal["keep", "drop"] = "keep",
     barcode_rule: str | None = None,
     min_barcode_match: float = 1.0,
+    array_reference: str | None = None,
+    barcode_coordinates: str | None = None,
+    whole_slide: bool = False,
+    loupe_alignment: str | None = None,
     imread_kwargs: str = "{}",
     image_models_kwargs: str = "{}",
 ) -> None:
@@ -818,6 +849,10 @@ def visium_wrapper(
         controls=controls,
         barcode_rule=None if barcode_rule is None else _parse_json_param(barcode_rule, "barcode_rule"),
         min_barcode_match=min_barcode_match,
+        array_reference=array_reference,
+        barcode_coordinates=barcode_coordinates,
+        whole_slide=whole_slide,
+        loupe_alignment=loupe_alignment,
         imread_kwargs=_parse_json_param(imread_kwargs, "imread_kwargs"),
         image_models_kwargs=_parse_json_param(image_models_kwargs, "image_models_kwargs"),
     )

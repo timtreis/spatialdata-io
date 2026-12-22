@@ -2,9 +2,9 @@ name: Test
 
 on:
   push:
-    branches: [main]
+    branches: [main, sddb/main]
   pull_request:
-    branches: [main]
+    branches: [main, sddb/main]
   schedule:
     - cron: "0 5 1,15 * *"
 
