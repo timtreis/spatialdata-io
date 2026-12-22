@@ -1452,3 +1452,16 @@ def test_positions_from_a_series_h5ad_and_beads_without_one_kept_apart(tmp_path:
     assert held.obs["barcode_deposited"].tolist() == ["B-1"] and _dense(held.X).tolist() == [[0, 2]]
     assert _dense(t.X).sum() + _dense(held.X).sum() == 9  # every count kept
     assert t.uns["spatialdata_io"]["without_position"] == {"table": "table_without_position", "n_cells": 1}
+
+
+def test_headerless_columns(tmp_path: Path) -> None:
+    """Audit item 9: a leading to_csv row index is dropped, a header-less data column raises."""
+    p = tmp_path / "t.csv"
+    p.write_text(",cell,center_x,center_y,G1,G2\n0,a,1,2,3,4\n1,b,5,6,7,8\n")
+    sdata = cell_table(p, unit="um", cell_id="cell")
+    assert list(sdata.tables["table"].var_names) == ["G1", "G2"]
+    p.write_text("cell,center_x,center_y,G1,,G2\na,1,2,3,9,4\nb,5,6,7,9,8\n")
+    with pytest.raises(ValueError, match="has no header but holds data"):
+        cell_table(p, unit="um", cell_id="cell")
+    p.write_text("cell,center_x,center_y,G1,G2,\na,1,2,3,4,\nb,5,6,7,8,\n")  # trailing delimiter: an empty column
+    assert list(cell_table(p, unit="um", cell_id="cell").tables["table"].var_names) == ["G1", "G2"]

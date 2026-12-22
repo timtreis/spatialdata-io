@@ -344,11 +344,8 @@ def _read_wide(
     missing = [c for c in meta if c not in df.columns]
     if missing:
         raise ValueError(f"Metadata columns {missing} not found in {counts.name}.")
-    gene_cols = [
-        c
-        for i, c in enumerate(df.columns)
-        if c != id_col and c not in meta and not (i > 0 and str(c).startswith("Unnamed:"))
-    ]
+    df = _drop_unnamed(df, id_col, counts.name)
+    gene_cols = [c for c in df.columns if c != id_col and c not in meta]
     bad = [c for c in gene_cols if not pd.api.types.is_numeric_dtype(df[c]) or (c not in nan_ok and df[c].isna().any())]
     if bad:
         raise ValueError(
@@ -554,7 +551,7 @@ def _read_coordinates(
     if id_col not in header:
         raise ValueError(f"Column {id_col!r} not found in {path.name}; available columns: {list(header)[:10]}.")
     df = _read_delimited(path, skiprows, dtype={id_col: str})
-    df = df.loc[:, [c for c in df.columns if c == id_col or not str(c).startswith("Unnamed:")]]
+    df = _drop_unnamed(df, id_col, path.name)
     df.index = pd.Index(df[id_col].astype(str))
     df = df.drop(columns=id_col)
     if not df.index.is_unique:
@@ -1221,3 +1218,22 @@ def _spacing_check(sdata: SpatialData, um_per_unit: float, window: tuple[float, 
             raise ValueError(f"{name}: median nearest-neighbour distance {median:.2f} µm is outside {lo} to {hi} µm.")
         out[name] = {"median_nn_um": median, "window_um": [lo, hi]}
     return out
+
+
+def _drop_unnamed(df: pd.DataFrame, id_col: str, name: str) -> pd.DataFrame:
+    """Drop header-less columns that hold no data: a leading ``to_csv`` row index or an all-empty column.
+
+    Any other header-less column holds data that has no name, so it raises instead of becoming a gene or vanishing.
+    """
+    drop = []
+    for i, c in enumerate(df.columns):
+        if c == id_col or not str(c).startswith("Unnamed:"):
+            continue
+        v = df[c]
+        n = len(v)
+        row_index = i == 0 and pd.api.types.is_integer_dtype(v) and (v.to_numpy() == np.arange(n)).all()
+        if row_index or v.isna().all():
+            drop.append(c)
+        else:
+            raise ValueError(f"Column {i} of {name} has no header but holds data; name it or pass it as cell_id.")
+    return df.drop(columns=drop)
