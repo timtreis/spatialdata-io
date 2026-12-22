@@ -190,7 +190,7 @@ def imzml(
     d = parser.imzmldict
     dim, count = d.get("max dimension x"), d.get("max count of pixels x")
     dim_px = float(dim) / float(count) if dim and count else None
-    px, px_source = _resolve_pixel_size(raw_px, dim_px, _header_has_unit(head), pixel_size_um)
+    px, px_source = _resolve_pixel_size(raw_px, dim_px, _header_unit(head), pixel_size_um)
     if pos2d is not None:  # 3DPosition states no unit and the header is a placeholder: only a stated pitch counts
         px, px_source = (pixel_size_um, "repository text") if pixel_size_um is not None else (None, None)
     measured = None
@@ -511,14 +511,24 @@ def _pixel_size(parser: Any) -> float | None:
     return float(x)
 
 
-def _header_has_unit(head: str) -> bool:
-    """Whether the header's pixel size cvParam (IMS:1000046) carries a unit attribute."""
+def _header_unit(head: str) -> str | None:
+    """The unit of the header's pixel size cvParam (IMS:1000046): ``"um"``, another unit's name, or ``None``."""
     m = re.search(r'<cvParam [^>]*accession="IMS:1000046"[^>]*>', head)
-    return m is not None and "unit" in m.group(0)
+    if m is None:
+        return None
+    acc = re.search(r'unitAccession="([^"]*)"', m.group(0))
+    name = re.search(r'unitName="([^"]*)"', m.group(0))
+    if acc is None and name is None:
+        return None
+    if (acc and acc.group(1) == "UO:0000017") or (
+        name and name.group(1).lower() in ("micrometer", "micrometre", "µm", "um")
+    ):
+        return "um"
+    return (name or acc).group(1)
 
 
 def _resolve_pixel_size(
-    raw: float | None, dim_px: float | None, has_unit: bool, text: float | None
+    raw: float | None, dim_px: float | None, unit: str | None, text: float | None
 ) -> tuple[float | None, str | None]:
     """The pixel size in µm and its source, from the header, the file's dimensions or the repository ``text``.
 
@@ -527,12 +537,15 @@ def _resolve_pixel_size(
         - 1.0: ``max dimension x / max count of pixels x`` if given (``"imzml dimensions"``), else ``text``;
         - with those dimensions: the side if it matches their ratio, the square root if it matches its square,
           else ``"inconsistent"`` (no pixel size);
-        - without them: above 1000 an area; at most 1000 and without a unit ambiguous (no pixel size, unless
-          ``text`` agrees within 5% with the header read as a side or as an area); otherwise the side.
+        - a unit other than µm: no pixel size (unless ``text``);
+        - without dimensions: in µm, above 1000 an area, else the side; without a unit ambiguous (no pixel size,
+          unless ``text`` agrees within 5% with the header read as a side or as an area).
     """
     from_text = (text, "repository text") if text is not None else (None, None)
     if raw is None:
         return from_text
+    if unit not in (None, "um"):  # a header in another unit (e.g. mm) is not read as µm
+        return from_text if text is not None else (None, f"header unit {unit}")
     if raw == 1.0:
         return (dim_px, "imzml dimensions") if dim_px is not None else from_text
     if dim_px is not None:
@@ -544,9 +557,9 @@ def _resolve_pixel_size(
             f"Header pixel size {raw} matches neither max dimension / pixels ({dim_px:.4g} µm) nor its square."
         )
         return None, "inconsistent"
-    if raw > _AREA_THRESHOLD:
+    if raw > _AREA_THRESHOLD and unit == "um":
         return math.sqrt(raw), "imzml header (area->sqrt)"
-    if not has_unit:
+    if unit is None or raw > _AREA_THRESHOLD:
         if text is not None and any(math.isclose(text, v, rel_tol=_DIM_TOL) for v in (raw, math.sqrt(raw))):
             return from_text
         return None, "ambiguous unitless header"

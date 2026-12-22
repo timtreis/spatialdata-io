@@ -536,3 +536,22 @@ def test_refusals_name_the_uuids(tmp_path: Path) -> None:
     _change_uuid(tmp_path / "m.ibd")
     with pytest.raises(ValueError, match=f"does not decode.*{bytes(range(16)).hex()} in the .ibd"):
         imzml(many)
+
+
+@pytest.mark.parametrize(
+    ("param", "expected", "source"),
+    [
+        ('value="0.02" unitName="millimeter" unitAccession="UO:0000016"', None, "header unit millimeter"),
+        ('value="400"', None, "ambiguous unitless header"),  # audit item 6: an area only by rule, no unit
+        ('value="10000"', None, "ambiguous unitless header"),
+        ('value="20" unitAccession="UO:0000017"', 20.0, "imzml header"),
+    ],
+)
+def test_header_unit_is_read(tmp_path: Path, param: str, expected: float | None, source: str) -> None:
+    settings = f'<cvParam cvRef="IMS" accession="IMS:1000046" name="pixel size" {param}/>'
+    uns = imzml(_write(tmp_path / "s.imzML", extra_settings=settings))["table"].uns["spatialdata_io"]
+    assert (uns["pixel_size_um"], uns["pixel_size_source"], uns["pitch_unknown"]) == (
+        expected,
+        source,
+        expected is None,
+    )
