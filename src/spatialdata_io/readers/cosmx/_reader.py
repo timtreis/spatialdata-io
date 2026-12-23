@@ -85,6 +85,8 @@ from ._stitching import (
     _polygons_to_label_raster,
     _read_stitched_cell_labels_from_dir,
     _read_stitched_image,
+    _tile_flip,
+    native_rows_flipped,
     stitch_segmentation_label_image,
 )
 from ._utils import (
@@ -301,7 +303,8 @@ class CosMxDatasetReader:
     n_workers
         Number of parallel workers for dask/zarr operations.
     flip_image
-        Whether to flip images vertically.
+        How the export stores its rasters (``True``: row ``r`` holds local ``y = height - 1 - r``); ``None``
+        decides it from the CellLabels and the cell centroids (:func:`native_rows_flipped`).
     polygons_as_labels
         If ``True``, rasterize polygons into a label image.
     fov_locs
@@ -337,7 +340,8 @@ class CosMxDatasetReader:
         self.fov_size_exact = fov_size_exact
         self.fovs = fovs
         self.n_workers = n_workers or 1
-        self.flip_image = bool(flip_image) if flip_image is not None else False
+        self.flip_image = flip_image
+        self._native: bool | None = None
         self.polygons_as_labels = polygons_as_labels
         self.keep_polygons_after_rasterize = keep_polygons_after_rasterize
         if image_normalization_percentile is not None:
@@ -473,6 +477,41 @@ class CosMxDatasetReader:
         base = self._lock_max_cell_id(current_max)
         return fov_ser * base * (cell_ser > 0).astype(int) + cell_ser
 
+    @property
+    def native_flipped(self) -> bool:
+        """How the export stores its rasters (see :func:`_tile_flip`): ``flip_image`` if given, else from the data."""
+        if self.flip_image is not None:
+            return bool(self.flip_image)
+        if self._native is None:
+            labels_dir = self.dataset.cell_labels_dir
+            if labels_dir is None or self.dataset.metadata_file is None:
+                raise NotImplementedError(
+                    "CosMx rasters are placed only when their orientation can be checked against the CellLabels and "
+                    "the cell centroids of the metadata file, or when flip_image is given (sddb io audit item 2)."
+                )
+            meta = _read_metadata_polars(self.dataset.metadata_file, n_rows=None)
+            cols = list(meta.columns)
+            names = {k: _match_canonical(cols, k) for k in ("fov", "cell_ID")}
+            if None in names.values() or not {"CenterX_local_px", "CenterY_local_px"} <= set(cols):
+                raise NotImplementedError(
+                    f"{self.dataset.metadata_file.name} has no fov / cell_ID / CenterX_local_px / CenterY_local_px to "
+                    "check the raster orientation against; pass flip_image to state it (sddb io audit item 2)."
+                )
+            centres = pd.DataFrame(
+                {
+                    "fov": meta[names["fov"]],
+                    "cell_ID": meta[names["cell_ID"]],
+                    "x": meta["CenterX_local_px"],
+                    "y": meta["CenterY_local_px"],
+                }
+            )
+            self._native = native_rows_flipped(find_cell_label_tifs(labels_dir), centres)
+            logger.info(
+                "CosMx rasters store local y %s (from CellLabels vs cell centroids).",
+                "bottom-up" if self._native else "top-down",
+            )
+        return self._native
+
     # -- Read images --
 
     def read_images(
@@ -484,33 +523,21 @@ class CosMxDatasetReader:
         channels: list[str] | None = None,
     ) -> dict[str, Image2DModel]:
         """Read morphology (and optionally protein) images."""
-        if self.dataset.morphology_2d_dir is None:
+        # Morphology2D, else the RawMorphologyImages an export may ship alone (sddb_5o6ss4irt2: never-drop)
+        images_dir = self.dataset.morphology_2d_dir or self.dataset.raw_morphology_dir
+        if images_dir is None:
             return {}
-        _refuse_raster("morphology images", self.dataset.morphology_2d_dir)
-
-        images_dir = self.dataset.morphology_2d_dir
         morphology_coords = _get_cosmx_morphology_coords(images_dir)
 
         if self.align_rasters_to_polygons and self.dataset.polygons_file is not None:
             self._get_polygons()
-        ox, oy = self._ensure_origin()
-
-        # Morphology TIFFs are stored y-inverted relative to the FOV-grid
-        # placement, so they need a vertical flip to co-register with
-        # transcripts/labels.  This must NOT depend on whether polygons were
-        # read — gating it on ``align_rasters_to_polygons`` left px-only images
-        # mirrored when read without polygons (issue #42).  ``flip_image``
-        # defaults to True (a user may pass ``flip_image=False`` for a dataset
-        # stored the other way).
-        per_fov_flip = self.flip_image
+        native = self.native_flipped  # images share the CellLabels' orientation (see _tile_flip)
 
         protein_dirs: dict[int, Path] = {}
         if read_proteins and self.dataset.analysis_results_dir is not None:
             protein_dirs = {
                 int(p.parent.name[3:]): p for p in self.dataset.analysis_results_dir.rglob("**/FOV*/ProteinImages")
             }
-
-        transform = _translation_transform(ox, oy)
 
         # Single FOV — no stitching
         if self.fovs and len(self.fovs) == 1:
@@ -527,11 +554,13 @@ class CosMxDatasetReader:
                 selected_channels=channels,
                 **imread_kwargs,
             )
-            if per_fov_flip:
+            if _tile_flip(self.fov_locs, fov, native):
                 image = image[:, ::-1, :]
+            # the tile's pixel (0, 0) is its FOV's corner, not the run's grid origin (io audit item 16)
+            at = _translation_transform(float(self.fov_locs.at[fov, "xmin"]), float(self.fov_locs.at[fov, "ymin"]))
             return {
                 _element_name("image", self.fovs): self._normalize_and_parse_image(
-                    image, c_coords, transform, image_models_kwargs
+                    image, c_coords, at, image_models_kwargs
                 )
             }
 
@@ -551,7 +580,7 @@ class CosMxDatasetReader:
             sel_locs,
             prot_subset,
             morphology_coords,
-            flip_image=per_fov_flip,
+            native_flipped=native,
             fovs_filter=fovs_filter,
             selected_channels=channels,
             n_workers=self.n_workers,
@@ -561,7 +590,7 @@ class CosMxDatasetReader:
         )
         if stitched is None:
             return {}
-        img_transform = _translation_transform(used_ox, used_oy) if tighten else transform
+        img_transform = _translation_transform(used_ox, used_oy)  # the canvas origin (io audit item 1)
         name = "stitched_image" if not self.fovs else _element_name("image", self.fovs)
         return {name: self._normalize_and_parse_image(stitched, c_coords, img_transform, image_models_kwargs)}
 
@@ -670,7 +699,11 @@ class CosMxDatasetReader:
             logger.warning(
                 "[transcripts] %s: %d numeric cells could not be parsed (e.g. line %d, %s=%r); stored as NaN, rows kept, "
                 "recorded in sdata.attrs['cosmx']['transcript_unparseable_values']",
-                src.name, len(unparseable), unparseable[0]["line"], unparseable[0]["column"], unparseable[0]["value"],
+                src.name,
+                len(unparseable),
+                unparseable[0]["line"],
+                unparseable[0]["column"],
+                unparseable[0]["value"],
             )
             points.attrs["cosmx_unparseable"] = {"file": src.name, "cells": list(unparseable)}  # see _assemble_sdata
         return {name: points}
@@ -823,12 +856,10 @@ class CosMxDatasetReader:
 
         # --- Path 2: flat CellLabels directory ---
         if self.dataset.cell_labels_dir is not None:
-            _refuse_raster("CellLabels", self.dataset.cell_labels_dir)
             return self._labels_from_cell_labels_dir()
 
         # --- Path 3: legacy CellStatsDir ---
         if self.dataset.cell_stats_dir is not None:
-            _refuse_raster("CellLabels", self.dataset.cell_stats_dir)
             return self._labels_from_cell_stats_dir()
 
         return {}, set()
@@ -869,11 +900,7 @@ class CosMxDatasetReader:
 
     def _labels_from_cell_labels_dir(self) -> tuple[dict[str, Labels2DModel], set[int]]:
         """Stitch pre-computed CellLabels TIFFs."""
-        # The per-FOV tile flip is derived from the ``flip_y`` column inside the
-        # stitcher (it is the inverse of the transcript-placement flip). We pass
-        # only ``self.flip_image`` here as the fallback used when no ``flip_y``
-        # column is present (labels read without transcripts). Folding ``flip_y``
-        # into ``flip_image`` here would double-apply it and mirror the labels.
+        # the per-FOV tile flip combines the export's raster orientation with each FOV's flip_y (see _tile_flip)
         fov_local_to_global = self._build_cell_label_luts()
 
         # When no cell_info.csv is available, build LUTs from the TIFFs
@@ -887,7 +914,7 @@ class CosMxDatasetReader:
             cast(Path, self.dataset.cell_labels_dir),  # checked by read_labels()
             self.fov_locs,
             fovs=self.fovs,
-            flip_image=self.flip_image,
+            native_flipped=self.native_flipped,
             n_workers=self.n_workers,
             fov_local_to_global=fov_local_to_global,
             fov_size=self._placement_size,
@@ -917,7 +944,7 @@ class CosMxDatasetReader:
             fov_position_file=str(self.dataset.fov_positions_file),
             cell_info_file=str(cell_stats_dir / f"{self.dataset.dataset_id}_cell_info.csv"),
             dataset_id=self.dataset.dataset_id,
-            flip_image=self.flip_image,
+            native_flipped=self.native_flipped,
             n_workers=self.n_workers,
             fovs=self.fovs if self.fovs else None,
             fov_size=self._placement_size,
@@ -986,12 +1013,10 @@ class CosMxDatasetReader:
         # that have no matching table row (acceptable: those cells simply
         # aren't in the expression matrix).
         if global_max_local > self.max_cell_id:
-            logger.warning(
-                "CellLabels contain local cell IDs up to %d but "
-                "max_cell_id is locked to %d. Some label IDs may not "
-                "match table rows.",
-                global_max_local,
-                self.max_cell_id,
+            # fov * base + local would then equal a real cell of the next FOV (io audit item 15)
+            raise ValueError(
+                f"CellLabels hold local cell ids up to {global_max_local}, above the locked max_cell_id "
+                f"{self.max_cell_id}; their global ids would collide across FOVs."
             )
 
         base = self.max_cell_id + 1
@@ -1214,7 +1239,7 @@ def _read_images_and_shapes(
             imread_kwargs=imread_kwargs,
             channels=channels,
         )
-        if read_images and reader.dataset.morphology_2d_dir is not None
+        if read_images and (reader.dataset.morphology_2d_dir or reader.dataset.raw_morphology_dir) is not None
         else {}
     )
     shapes = reader.read_shapes() if read_polygons else {}
@@ -1534,24 +1559,6 @@ def _local_px_max(datasets: list[CosMxDataset]) -> tuple[tuple[float, float], li
     return None
 
 
-# The raster code stays tested (tests switch this on); production reads refuse until the audit items are fixed.
-ALLOW_UNVERIFIED_RASTERS = False
-
-
-def _refuse_raster(what: str, where: Path) -> None:
-    """Refuse a stitched raster read until its placement is fixed (sddb io audit 2026-12-22, items 1, 2, 14, 16).
-
-    The stitched image can sit offset from polygons and transcripts, and images and CellLabels are flipped by
-    different rules; no published record has either, so a read stops here instead of storing a misplaced raster.
-    """
-    if ALLOW_UNVERIFIED_RASTERS:
-        return
-    raise NotImplementedError(
-        f"CosMx {what} ({where.name}) are not read in this build: their placement against polygons and "
-        "transcripts is not verified (sddb io audit items 1, 2, 14, 16). Pass read_images=False / read_labels=False."
-    )
-
-
 # a FOV size from the local px maxima: only a lower bound, used for the FOV boxes and nothing else
 FOV_SIZE_LOWER_BOUND = "local_px_lower_bound"
 _TABLES_ONLY = (
@@ -1790,7 +1797,7 @@ def _present_fovs(dataset: CosMxDataset) -> set[int]:
     present: set[int] = set()
     for s in sources:
         present |= detect_fovs_with_data(
-            morphology_2d_dir=s.morphology_2d_dir,
+            morphology_2d_dir=s.morphology_2d_dir or s.raw_morphology_dir,
             cell_labels_dir=s.cell_labels_dir,
             cell_stats_dir=s.cell_stats_dir,
             analysis_results_dir=s.analysis_results_dir,
@@ -1965,10 +1972,10 @@ def cosmx(
     n_workers
         Number of parallel workers for stitching operations.
     flip_image
-        Flip morphology images vertically to co-register with transcripts and
-        labels.  Defaults to ``True`` when ``None`` (CosMx morphology TIFFs are
-        stored y-inverted relative to the FOV-grid placement); pass ``False`` for
-        a dataset stored the other way.
+        How the export stores its morphology images and CellLabels (both share one orientation): ``True`` when
+        raster row ``r`` holds local ``y = height - 1 - r``. ``None`` decides it from the CellLabels and the
+        metadata's cell centroids (two-sided, else the rasters are refused); images are read from ``Morphology2D``,
+        else ``RawMorphologyImages``.
     image_normalization_percentile
         Optional per-channel contrast normalization for morphology/protein images, applied
         post-stitching on top of the dtype-max scaling.  ``None`` (default) keeps the plain
@@ -2086,16 +2093,9 @@ def cosmx(
 
     dataset = _set_up_cosmx_dataset_for_conversion(path=path, dataset_id=dataset_id)
 
-    # Morphology TIFFs are stored y-inverted relative to the FOV-grid placement,
-    # so they need a vertical flip to co-register with transcripts/labels.  When
-    # the user does not specify, default to flipping (issue #42).  This replaces
-    # an earlier heuristic that inferred the flip from the transcript coordinate
-    # convention (``not flip_y``) — the wrong signal, which left px-only images
-    # mirrored when read without polygons.  Resolve here, BEFORE the multimodal
-    # dispatch, so both single- and multi-modal paths get the same default.
-    if flip_image is None:
-        flip_image = True
-    flip_image = bool(flip_image)
+    # How the rasters are stored is decided from the data unless given (see CosMxDatasetReader.native_flipped).
+    if flip_image is not None:
+        flip_image = bool(flip_image)
 
     # --- Multimodal dispatch ---
     if dataset.modalities:

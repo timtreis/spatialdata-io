@@ -211,8 +211,12 @@ def _get_cosmx_morphology_coords(images_dir: Path) -> list[str]:
         description = page.description
         substrings = re.findall(r'"BiologicalTarget": "(.*?)",', description)
         channels = re.findall(r'"ChannelId": "(.*?)",', description)
-        channel_order = list(re.findall(r'"ChannelOrder": "(.*?)",', description)[0])
-        return [substrings[channels.index(x)] if x in channels else x for x in channel_order]
+        order = re.findall(r'"ChannelOrder": "(.*?)",', description)
+        channel_order = list(order[0]) if order else []
+        if not channel_order or not set(channel_order) <= set(channels):
+            # RawMorphologyImages state "ChannelOrder": "Unknown" (Run5469_S2): the planes have no names
+            return []
+        return [substrings[channels.index(x)] for x in channel_order]
 
 
 def _get_cosmx_protein_name(image_path: Path) -> str:
@@ -252,6 +256,13 @@ def _read_fov_image(
 ) -> tuple[da.Array, list[str]]:
     image = imread(morphology_path, **imread_kwargs)
     image = _to_float01_dtype_max(image)
+    if not morphology_coords:  # the file names no channel order: number the planes
+        morphology_coords = [f"channel_{i}" for i in range(image.shape[0])]
+    elif len(morphology_coords) != image.shape[0]:
+        raise ValueError(
+            f"{morphology_path.name} has {image.shape[0]} planes but its header names {len(morphology_coords)} "
+            f"channels ({morphology_coords})."
+        )
 
     protein_names: list[str] = []
     if protein_path is not None:

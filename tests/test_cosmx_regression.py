@@ -329,7 +329,8 @@ def sdio():
 
 def _read(sdio, path: Path, **kw):
     """Read a fixture with sensible defaults for fast testing."""
-    defaults = {"n_workers": 1, "read_transcripts": False}
+    # synthetic fixtures have no CellLabels + centroids to decide the raster orientation from: state it
+    defaults = {"n_workers": 1, "read_transcripts": False, "flip_image": True}
     defaults.update(kw)
     return sdio.cosmx(path, **defaults)
 
@@ -863,7 +864,7 @@ class TestLabelTranscriptCoRegistration:
             labels_dir,
             fov_locs.copy(),
             fovs={1},
-            flip_image=False,
+            native_flipped=False,  # the synthetic tile stores local y top-down (as the pancreas export)
             n_workers=1,
             fov_local_to_global=None,
         )
@@ -885,37 +886,14 @@ class TestLabelTranscriptCoRegistration:
 
 
 class TestLabelTileFlip:
-    """Unit tests for the per-FOV label-tile flip rule (``_label_tile_flip``)."""
-
-    @staticmethod
-    def _locs(flip_y: bool):
-        return pd.DataFrame(
-            {"xmin": [0.0, 4256.0], "ymin": [0.0, 0.0], "flip_y": [flip_y, flip_y]},
-            index=pd.Index([1, 2], name="fov"),
-        )
-
-    def test_flip_y_true_means_no_tile_flip(self):
-        from spatialdata_io.readers.cosmx._stitching import _label_tile_flip
-
-        locs = self._locs(True)
-        assert _label_tile_flip(locs, 1, flip_image=False) is False
-        # flip_y is authoritative — it overrides the flip_image fallback
-        assert _label_tile_flip(locs, 2, flip_image=True) is False
-
-    def test_fallback_when_fov_absent_from_locs(self):
-        from spatialdata_io.readers.cosmx._stitching import _label_tile_flip
-
-        locs = self._locs(True)  # only FOVs 1, 2
-        assert _label_tile_flip(locs, 99, flip_image=True) is True
-        assert _label_tile_flip(locs, 99, flip_image=False) is False
+    """The legacy CellStatsDir stitcher places its tiles by the same rule as the others (``_tile_flip``)."""
 
     def test_cellstats_stitcher_coregisters_px_only(self, tmp_path):
         """End-to-end #41: the legacy CellStatsDir stitcher must co-register
         labels with transcripts on a px-only (flip_y=True) dataset.
 
-        We pass ``flip_image=True`` to prove ``flip_y`` overrides it: pre-fix the
-        tile flipped by ``flip_image`` (mirrored vs the direct-placed
-        transcripts); post-fix it flips ``not flip_y`` (= no flip).
+        The synthetic tile stores local y top-down (``native_flipped=False``), so a
+        flip_y=True FOV is placed unflipped.
         """
         from spatialdata_io.readers.cosmx._io import _read_fov_locs
         from spatialdata_io.readers.cosmx._stitching import stitch_segmentation_label_image
@@ -954,9 +932,9 @@ class TestLabelTileFlip:
             fov_position_file=str(pos_file),
             cell_info_file=str(ci_file),
             dataset_id=prefix,
-            flip_image=True,
+            native_flipped=False,
             n_workers=1,
-            fovs={fov},  # inert here: overridden by flip_y
+            fovs={fov},
         )
         lab = np.asarray(stitched.compute() if hasattr(stitched, "compute") else stitched)
 
@@ -1052,11 +1030,7 @@ class TestTranscriptAlignmentE2E:
         root = self._build(tmp_path, "TxAlign", offset)
         # keep cell polygons as shapes (don't rasterise) so we can compare
         sdata = sdio.cosmx(
-            root,
-            n_workers=1,
-            read_transcripts=True,
-            read_proteins=False,
-            polygons_as_labels=False,
+            root, n_workers=1, read_transcripts=True, read_proteins=False, polygons_as_labels=False, flip_image=True
         )
         pts = next(iter(sdata.points.values()))
         shp = next(v for k, v in sdata.shapes.items() if "box" not in k.lower())
@@ -1094,7 +1068,9 @@ class TestPolygonReading:
         fl = _read_fov_locs(fixture_a / "S0_fov_positions_file.csv.gz", fov_size=(FOV_SIZE, FOV_SIZE))
         reads = [_read_polygons_csv(csv, fov_locs=fl, use_polars=True)[["fov", "cell_ID"]] for _ in range(3)]
         cols = {c.lower(): c for c in pl.read_csv(csv, n_rows=0).columns}
-        first = pl.read_csv(csv).select(cols["fov"], cols.get("cell_id", cols.get("cellid"))).unique(maintain_order=True)
+        first = (
+            pl.read_csv(csv).select(cols["fov"], cols.get("cell_id", cols.get("cellid"))).unique(maintain_order=True)
+        )
         assert all(r.equals(reads[0]) for r in reads)
         assert reads[0].drop_duplicates().to_numpy().tolist() == first.to_numpy().tolist()
 
@@ -1364,7 +1340,7 @@ class TestFovSize:
     def test_old_camera_run_keeps_every_cell(self, sdio, tmp_path, polygons_as_labels, caplog):
         root = _camera_run(tmp_path / "old", 5472, 3648, _OLD_CAMERA_CELLS)
         with caplog.at_level("WARNING"):
-            sdata = sdio.cosmx(root, polygons_as_labels=polygons_as_labels, **self._KW)
+            sdata = sdio.cosmx(root, polygons_as_labels=polygons_as_labels, **self._KW, flip_image=True)
         assert sdata.attrs["cosmx"]["fov_size_px"] == [5472, 3648]
         assert sdata.attrs["cosmx"]["fov_size_source"] == "fov_image"
         table = sdata["cell_data"]
@@ -1381,15 +1357,15 @@ class TestFovSize:
         with pytest.raises(
             ValueError, match=r"only a lower bound.*polygon label canvas.*fov_size_px=\(width, height\)"
         ):
-            sdio.cosmx(root, **self._KW)
+            sdio.cosmx(root, **self._KW, flip_image=True)
         # FOV boxes alone may use the lower bound: polygon vertices reach 5300 + 25 and 3500 + 25 * sin(60°) local px
-        sdata = sdio.cosmx(root, polygons_as_labels=False, **self._KW)
+        sdata = sdio.cosmx(root, polygons_as_labels=False, **self._KW, flip_image=True)
         assert sdata.attrs["cosmx"]["fov_size_source"] == "local_px_lower_bound"
         assert sdata.attrs["cosmx"]["fov_size_px"] == [5325, 3522]
         assert self._boxes(sdata) == [(5325, 3522)] * 2
         assert sdata["cell_data"].n_obs == 2 * len(_OLD_CAMERA_CELLS)
         # a stated size overrides everything
-        sdata = sdio.cosmx(root, fov_size_px=(5472, 3648), **self._KW)
+        sdata = sdio.cosmx(root, fov_size_px=(5472, 3648), **self._KW, flip_image=True)
         assert sdata.attrs["cosmx"]["fov_size_px"] == [5472, 3648]
         assert sdata.attrs["cosmx"]["fov_size_source"] == "argument"
         assert self._label_ids(sdata)[1] == set(sdata["cell_data"].obs["global_cell_id"].astype(int))
@@ -1397,7 +1373,7 @@ class TestFovSize:
     def test_lower_bound_px_mm_polygons_raise(self, sdio, tmp_path):
         root = _camera_run(tmp_path / "old", 5472, 3648, _OLD_CAMERA_CELLS, labels=False, pxmm=True)
         with pytest.raises(ValueError, match="polygon y flip of px\\+mm FOVs"):
-            sdio.cosmx(root, polygons_as_labels=False, **self._KW)
+            sdio.cosmx(root, polygons_as_labels=False, **self._KW, flip_image=True)
 
     @staticmethod
     def _gid(sdata, fov: int, cell: int) -> int:
@@ -1434,7 +1410,7 @@ class TestFovSize:
         # far y edge; GSM9170946), so a width / height swap would put it elsewhere. Polygons and CellLabels must both
         # land there. Old-camera px+mm deposits are unverified: the 27 measured were all 4256 px FOVs.
         root = _camera_run(tmp_path / "old", 5472, 3648, _OLD_CAMERA_CELLS, pxmm=pxmm)
-        sdata = sdio.cosmx(root, polygons_as_labels=False, **self._KW)
+        sdata = sdio.cosmx(root, polygons_as_labels=False, **self._KW)  # orientation decided from the CellLabels
         assert sdata.attrs["cosmx"]["fov_size_px"] == [5472, 3648]
         gid = self._gid(sdata, 2, 3)
         want = (5472 + 4500, -1000 if pxmm else 1000)
@@ -1447,7 +1423,7 @@ class TestFovSize:
         # no FOV image, local px maxima in the T141 current-camera range 4000-4256: 4256 x 4256 px, as 7ea45a5 placed it
         cells = [(200, 200), (2000, 1800), (4100, 1000), (3000, 4050)]
         root = _camera_run(tmp_path / "cur", 4256, 4256, cells, labels=False, pxmm=pxmm)
-        sdata = sdio.cosmx(root, polygons_as_labels=False, **self._KW)
+        sdata = sdio.cosmx(root, polygons_as_labels=False, **self._KW, flip_image=True)
         assert sdata.attrs["cosmx"]["fov_size_px"] == [4256, 4256]
         assert sdata.attrs["cosmx"]["fov_size_source"] == "spec_current_camera_extent"
         assert self._boxes(sdata) == [(4256, 4256)] * 2
@@ -1460,7 +1436,9 @@ class TestFovSize:
         # the first polygon starts at local (175, 175), not at the FOV origin: the label canvas starts at the FOV
         # origin, so its translation must carry that offset as well as the polygon origin
         root = _camera_run(tmp_path / "cur", 4256, 4256, _CURRENT_CAMERA_CELLS, labels=False, pxmm=pxmm)
-        sdata = sdio.cosmx(root, polygons_as_labels=True, keep_polygons_after_rasterize=True, **self._KW)
+        sdata = sdio.cosmx(
+            root, polygons_as_labels=True, keep_polygons_after_rasterize=True, **self._KW, flip_image=True
+        )
         assert sdata.attrs["cosmx"]["fov_size_px"] == [4256, 4256]
         for gid in sdata["cell_data"].obs["global_cell_id"].astype(int):
             (lx, ly), (px, py) = self._label_centre(sdata, gid), self._polygon_centre(sdata, gid)
@@ -1472,12 +1450,12 @@ class TestFovSize:
         root = _camera_run(tmp_path / "mixed", 5472, 3648, _OLD_CAMERA_CELLS)
         tifffile.imwrite(root / "CellLabels" / "CellLabels_F002.tif", np.zeros((3000, 5000), dtype=np.uint16))
         with pytest.raises(ValueError, match=r"CellLabels differ in shape: 5000 x 3000 px .*; 5472 x 3648 px"):
-            sdio.cosmx(root, **self._KW)
+            sdio.cosmx(root, **self._KW, flip_image=True)
 
     def test_tile_larger_than_the_stated_size_raises(self, sdio, tmp_path):
         root = _camera_run(tmp_path / "old", 5472, 3648, _OLD_CAMERA_CELLS)
         with pytest.raises(ValueError, match="larger than the run's FOV 4256x4256; placing it would crop the tile"):
-            sdio.cosmx(root, fov_size_px=(4256, 4256), polygons_as_labels=False, **self._KW)
+            sdio.cosmx(root, fov_size_px=(4256, 4256), polygons_as_labels=False, **self._KW, flip_image=True)
 
     def test_planar_tiff_header_gives_height_and_width(self, tmp_path):
         import tifffile
@@ -1492,7 +1470,7 @@ class TestFovSize:
     def test_current_camera_run_unchanged(self, sdio, tmp_path, polygons_as_labels):
         # the same n_obs, label shape and FOV boxes as the fixed 4256 px reader (7ea45a5) gave on this run
         root = _camera_run(tmp_path / "cur", 4256, 4256, _CURRENT_CAMERA_CELLS)
-        sdata = sdio.cosmx(root, polygons_as_labels=polygons_as_labels, **self._KW)
+        sdata = sdio.cosmx(root, polygons_as_labels=polygons_as_labels, **self._KW, flip_image=True)
         assert sdata.attrs["cosmx"]["fov_size_px"] == [4256, 4256]
         assert sdata["cell_data"].n_obs == 2 * len(_CURRENT_CAMERA_CELLS)
         shape, ids = self._label_ids(sdata)
@@ -1509,12 +1487,12 @@ class TestFovSize:
         _write_csv(root / "R_exprMat_file.csv", _make_expr_mat([1]))
         _write_csv(root / "R_metadata_file.csv", _make_metadata([1]))
         with pytest.raises(ValueError, match=r"CosMx FOV size unknown: no FOV image.*fov_size_px=\(width, height\)"):
-            sdio.cosmx(root, n_workers=1)
+            sdio.cosmx(root, n_workers=1, flip_image=True)
         # the tables alone need no FOV size
         kw = dict.fromkeys(
             ("read_images", "read_labels", "read_polygons", "read_transcripts", "add_fovs_as_shapes"), False
         )
-        sdata = sdio.cosmx(root, n_workers=1, **kw)
+        sdata = sdio.cosmx(root, n_workers=1, **kw, flip_image=True)
         assert sdata["cell_data"].n_obs == N_CELLS_PER_FOV
         assert sdata.attrs["cosmx"]["fov_size_px"] is None
 
@@ -1528,7 +1506,7 @@ class TestFovSize:
         _write_csv(root / "S0_exprMat_file.csv", _make_expr_mat([1], n_cells=6))
         _write_csv(root / "S0_metadata_file.csv", _make_metadata([1], n_cells=6))
         with caplog.at_level("WARNING"):
-            sdata = sdio.cosmx(root, fov_size_px=(FOV_SIZE, FOV_SIZE), **self._KW)
+            sdata = sdio.cosmx(root, fov_size_px=(FOV_SIZE, FOV_SIZE), **self._KW, flip_image=True)
         assert sdata["cell_data"].n_obs == 6
         assert "1 of 6 cell(s) are not in the rasterised labels; they are kept" in caplog.text
 
@@ -1542,7 +1520,7 @@ class TestFovSize:
         _write_csv(root / "S0_exprMat_file.csv", _make_expr_mat([1], n_cells=5))
         _write_csv(root / "S0_metadata_file.csv", _make_metadata([1], n_cells=4))
         with caplog.at_level("WARNING"):
-            sdata = sdio.cosmx(root, fov_size_px=(FOV_SIZE, FOV_SIZE), **self._KW)
+            sdata = sdio.cosmx(root, fov_size_px=(FOV_SIZE, FOV_SIZE), **self._KW, flip_image=True)
         obs = sdata["cell_data"].obs
         assert len(obs) == 5
         assert obs["cell_ID"].astype(int).tolist() == [1, 2, 3, 4, 5]
@@ -1654,8 +1632,8 @@ class TestImageFlipOrientation:
             "read_gexp": False,
             "read_labels": False,
         }
-        sd_with = sdio.cosmx(fixture_b, read_polygons=True, **common)
-        sd_without = sdio.cosmx(fixture_b, read_polygons=False, **common)
+        sd_with = sdio.cosmx(fixture_b, read_polygons=True, **common, flip_image=True)
+        sd_without = sdio.cosmx(fixture_b, read_polygons=False, **common, flip_image=True)
         if not sd_with.images or not sd_without.images:
             pytest.skip("No images")
         a_with = _img_array(sd_with)
@@ -1682,7 +1660,7 @@ class TestImageFlipOrientation:
             "read_labels": False,
             "read_polygons": False,
         }
-        a_default = _img_array(sdio.cosmx(fixture_b, **common))  # flip_image=None -> True
+        a_default = _img_array(sdio.cosmx(fixture_b, **common, flip_image=True))  # flip_image=None -> True
         a_noflip = _img_array(sdio.cosmx(fixture_b, flip_image=False, **common))
         assert np.array_equal(a_default, a_noflip[:, ::-1, :]), (
             "flip_image=False should yield the un-flipped image (vertical mirror of the default flipped one)"
@@ -1724,6 +1702,7 @@ class TestMultimodalImageFlip:
             read_gexp=False,
             read_labels=False,
             read_polygons=True,
+            flip_image=True,
         )
         if not sdata.images:
             pytest.skip("No images")
@@ -1750,13 +1729,13 @@ class TestPreview:
         import matplotlib
 
         matplotlib.use("Agg")
-        assert sdio.cosmx(fixture_a, preview_fovs=True) is None
+        assert sdio.cosmx(fixture_a, preview_fovs=True, flip_image=True) is None
 
     def test_with_subset(self, sdio, fixture_a):
         import matplotlib
 
         matplotlib.use("Agg")
-        assert sdio.cosmx(fixture_a, fovs=[1], preview_fovs=True) is None
+        assert sdio.cosmx(fixture_a, fovs=[1], preview_fovs=True, flip_image=True) is None
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1900,7 +1879,7 @@ class TestSkipEmptyFovs:
     }
 
     def test_prune_tightens_and_matches_labels(self, sdio, fixture_phantom):
-        sd = sdio.cosmx(fixture_phantom, skip_empty_fovs=True, **self._COMMON)
+        sd = sdio.cosmx(fixture_phantom, skip_empty_fovs=True, **self._COMMON, flip_image=True)
         _, ih, iw = _img_shape(sd)
         lh, lw = _label_shape(sd)
         assert iw <= FOV_SIZE + 10, f"image canvas not tightened: {iw}"
@@ -1910,14 +1889,14 @@ class TestSkipEmptyFovs:
         assert abs(_global_x(next(iter(sd.labels.values()))) - FOV_SIZE) <= 1
 
     def test_prune_drops_phantom_fov_box(self, sdio, fixture_phantom):
-        sd = sdio.cosmx(fixture_phantom, skip_empty_fovs=True, add_fovs_as_shapes=True, **self._COMMON)
+        sd = sdio.cosmx(fixture_phantom, skip_empty_fovs=True, add_fovs_as_shapes=True, **self._COMMON, flip_image=True)
         keys = [k for k in sd.shapes if "fov_box" in k]
         assert keys and len(sd.shapes[keys[0]]) == 1, "phantom FOV box not pruned"
 
     def test_no_skip_still_tightens_image_via_seen_filter(self, sdio, fixture_phantom):
         # Part 2: even with skip_empty_fovs=False, the image canvas is tightened
         # to image-bearing FOVs and stays co-registered with the labels.
-        sd = sdio.cosmx(fixture_phantom, skip_empty_fovs=False, **self._COMMON)
+        sd = sdio.cosmx(fixture_phantom, skip_empty_fovs=False, **self._COMMON, flip_image=True)
         _, ih, iw = _img_shape(sd)
         lh, lw = _label_shape(sd)
         assert iw <= FOV_SIZE + 10, f"image canvas not tightened w/o skip: {iw}"
@@ -1940,6 +1919,7 @@ class TestSkipEmptyFovs:
             polygons_as_labels=False,
             read_images=True,
             read_labels=False,
+            flip_image=True,
         )
         keys = [k for k in sd.shapes if "fov_box" in k]
         assert keys and len(sd.shapes[keys[0]]) == 2, "skip_empty_fovs=False must keep every listed FOV box"
@@ -1959,6 +1939,7 @@ class TestSkipEmptyFovs:
             polygons_as_labels=False,
             read_images=True,
             read_labels=False,
+            flip_image=True,
         )
         assert not sd.images, "requesting a phantom FOV silently read other FOVs' images"
 
@@ -2166,9 +2147,9 @@ class TestImageNormalizationEndToEnd:
             "read_labels": False,
             "read_polygons": True,
         }
-        arr = _img_array(sdio.cosmx(fixture_multimodal, image_normalization_percentile=99.9, **kw))
+        arr = _img_array(sdio.cosmx(fixture_multimodal, image_normalization_percentile=99.9, **kw, flip_image=True))
         assert arr.max() > 0.9, "opt-in normalization did not reach the multimodal morphology image"
-        arr0 = _img_array(sdio.cosmx(fixture_multimodal, **kw))
+        arr0 = _img_array(sdio.cosmx(fixture_multimodal, **kw, flip_image=True))
         assert arr0.max() < 0.05, "default should keep legacy (dim) scaling on the multimodal path"
 
     def test_scales_recorded_reversible_and_survive_round_trip(self, sdio, fixture_lowsig, tmp_path):
@@ -2339,7 +2320,9 @@ class TestAtomxStringIdsWithoutPositions:
 
     def test_tables_only(self, sdio, tmp_path):
         self._write(tmp_path / "d")
-        sdata = sdio.cosmx(tmp_path / "d", read_transcripts=True, read_images=True, add_fovs_as_shapes=True)
+        sdata = sdio.cosmx(
+            tmp_path / "d", read_transcripts=True, read_images=True, add_fovs_as_shapes=True, flip_image=True
+        )
         assert not sdata.shapes and not sdata.images and not sdata.points
         table = sdata["cell_data"]
         assert table.shape == (3, 2)
@@ -2452,7 +2435,9 @@ def _tx_with_a_malformed_number(path: Path, n: int = 400) -> None:
     # sddb_w5bcqjndet: Bruker's Run5642_S3_Quarter_tx_file.csv line 29,518,023 holds "-6384.2.499666667"
     rows = [f"1,{i},c_1_1_{i},{i}.5,2.0,1.0,2.0,1,G{i % 7},None" for i in range(n)]
     rows[300] = "1,300,c_1_1_300,-6384.2.499666667,2.0,1.0,2.0,1,G6,None"
-    path.write_text("fov,cell_ID,cell,x_local_px,y_local_px,x_global_px,y_global_px,z,target,CellComp\n" + "\n".join(rows) + "\n")
+    path.write_text(
+        "fov,cell_ID,cell,x_local_px,y_local_px,x_global_px,y_global_px,z,target,CellComp\n" + "\n".join(rows) + "\n"
+    )
 
 
 @pytest.mark.parametrize("big", [False, True])
@@ -3033,7 +3018,9 @@ class TestTranscriptColumnsAreKept:
             df[name] = value(len(df)) if callable(value) else value
         _write_csv(src, df, compress=True)
         monkeypatch.setattr(_reader, "_maybe_warn_big_file", lambda *a, **kw: big)
-        sdata = sdio.cosmx(root, n_workers=1, read_transcripts=True, read_proteins=False, polygons_as_labels=False)
+        sdata = sdio.cosmx(
+            root, n_workers=1, read_transcripts=True, read_proteins=False, polygons_as_labels=False, flip_image=True
+        )
         return df, sdata
 
     @pytest.mark.parametrize("big", [False, True])
@@ -3089,7 +3076,9 @@ class TestTranscriptColumnsAreKept:
         root = TestTranscriptAlignmentE2E._build(tmp_path / "in", "S0", 0.0)
         (src,) = root.glob("*_tx_file.csv.gz")
         _write_csv(src, pd.read_csv(src).drop(columns=missing), compress=True)
-        sdata = sdio.cosmx(root, n_workers=1, read_transcripts=True, read_proteins=False, polygons_as_labels=False)
+        sdata = sdio.cosmx(
+            root, n_workers=1, read_transcripts=True, read_proteins=False, polygons_as_labels=False, flip_image=True
+        )
         (points,) = sdata.points.values()
         assert not [c for c in points.columns if c.endswith("_deposited")]
 
@@ -3170,7 +3159,9 @@ def test_transcripts_in_a_fov_without_position_are_refused():
     from spatialdata_io.readers.cosmx._reader import CosMxDatasetReader
 
     locs = pd.DataFrame({"xmin": [0.0, 100.0], "ymin": [0.0, 0.0], "flip_y": [True, True]}, index=[1, 2])
-    df = dd.from_pandas(pd.DataFrame({"fov": [1, 2, 3], "x_local_px": [1.0, 2, 3], "y_local_px": [1.0, 2, 3]}), npartitions=1)
+    df = dd.from_pandas(
+        pd.DataFrame({"fov": [1, 2, 3], "x_local_px": [1.0, 2, 3], "y_local_px": [1.0, 2, 3]}), npartitions=1
+    )
     fake = SimpleNamespace(fov_locs=locs, _fov_height=50)
     with pytest.raises(ValueError, match=r"FOV\(s\) \[3\]"):
         CosMxDatasetReader._place_transcripts(fake, df)
@@ -3178,11 +3169,30 @@ def test_transcripts_in_a_fov_without_position_are_refused():
     assert placed[["x_global_px", "y_global_px"]].notna().all().all()
 
 
-@pytest.mark.cosmx_raster_guard
-def test_raster_reads_are_refused(fixture_a):
-    """Audit items 1, 2, 14, 16: image and CellLabels reads stop until their placement is fixed."""
-    from spatialdata_io import cosmx
+def test_native_rows_flipped_is_decided_two_sided(tmp_path):
+    """Audit item 2: the raster orientation comes from CellLabels vs centroids, both readings, else it raises."""
+    import tifffile
 
-    with pytest.raises(NotImplementedError, match="not read in this build"):
-        cosmx(fixture_a, read_labels=False, read_polygons=False, read_transcripts=False)
-    cosmx(fixture_a, read_images=False, read_labels=False, read_transcripts=False)  # tables and polygons still read
+    from spatialdata_io.readers.cosmx._stitching import native_rows_flipped
+
+    lab = np.zeros((40, 60), dtype=np.uint16)
+    centres = pd.DataFrame({"fov": [1, 1], "cell_ID": [1, 2], "x": [10.0, 40.0], "y": [5.0, 30.0]})
+    lab[40 - 1 - 5 - 2 : 40 - 1 - 5 + 3, 8:13] = 1  # stored bottom-up: row = height - 1 - y
+    lab[40 - 1 - 30 - 2 : 40 - 1 - 30 + 3, 38:43] = 2
+    tifffile.imwrite(tmp_path / "CellLabels_F001.tif", lab)
+    tifs = {1: tmp_path / "CellLabels_F001.tif"}
+    assert native_rows_flipped(tifs, centres) is True
+    tifffile.imwrite(tmp_path / "CellLabels_F001.tif", lab[::-1])
+    assert native_rows_flipped(tifs, centres) is False
+    tifffile.imwrite(tmp_path / "CellLabels_F001.tif", np.zeros_like(lab))
+    with pytest.raises(ValueError, match="orientation is not clear"):
+        native_rows_flipped(tifs, centres)
+
+
+def test_tile_flip_combines_orientation_and_flip_y():
+    from spatialdata_io.readers.cosmx._stitching import _tile_flip
+
+    locs = pd.DataFrame({"flip_y": [True, False]}, index=[1, 2])
+    # bottom-up rows (Run5469_S2) are reversed for y = y0 + y_local, kept for y = y0 + height - y_local
+    assert (_tile_flip(locs, 1, True), _tile_flip(locs, 2, True)) == (True, False)
+    assert (_tile_flip(locs, 1, False), _tile_flip(locs, 2, False)) == (False, True)

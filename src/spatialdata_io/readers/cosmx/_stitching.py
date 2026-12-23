@@ -166,18 +166,49 @@ def _snap_fov_grid(
     return fov_locs
 
 
-def _label_tile_flip(fov_locs: pd.DataFrame, fov: int, flip_image: bool) -> bool:
-    """Per-FOV label-tile flip: the inverse of ``flip_y``.
+def _tile_flip(fov_locs: pd.DataFrame, fov: int, native_flipped: bool) -> bool:
+    """Whether a FOV's raster tile (morphology image or CellLabels) is reversed in y before it is placed.
 
-    Transcripts are placed in coordinate space via ``flip_y`` (see
-    :func:`spatialdata_io.readers.cosmx._io.place_local_in_fov_grid`), so a label
-    raster co-registers iff it is flipped ``not flip_y``.  When ``flip_y`` is
-    unavailable (column absent, or FOV missing from the table) fall back to
-    ``flip_image``.  Single source of truth for both label stitchers (#39 / #41).
+    ``native_flipped`` says how the export stores its rasters: ``True`` when raster row ``r`` holds local
+    ``y = height - 1 - r`` (Run5469_S2, zenodo 11108209: CellLabels ids at the metadata centroids match only so),
+    ``False`` when row ``r`` holds local ``y = r``. Morphology images and CellLabels share one orientation (same
+    export, mean image intensity inside cells 3.1x outside only without a relative flip). The FOV's ``flip_y``
+    (see :func:`spatialdata_io.readers.cosmx._io.place_local_in_fov_grid`) places local y at ``y0 + y_local``
+    (``True``) or ``y0 + height - y_local`` (``False``); the tile is reversed when its rows run against that.
     """
-    if "flip_y" in fov_locs.columns and fov in fov_locs.index:
-        return not bool(fov_locs.at[fov, "flip_y"])
-    return flip_image
+    flip_y = bool(fov_locs.at[fov, "flip_y"]) if "flip_y" in fov_locs.columns and fov in fov_locs.index else False
+    return native_flipped == flip_y
+
+
+def native_rows_flipped(label_tifs: dict[int, Path], centres: pd.DataFrame, *, n_fovs: int = 3) -> bool:
+    """How an export stores its rasters, from its CellLabels and its cells' local centroids (two-sided).
+
+    ``centres`` holds ``fov``, ``cell_ID``, ``x`` and ``y`` (local px, e.g. ``CenterX_local_px``). For up to
+    ``n_fovs`` FOVs, the share of cells whose label id at their centroid is their own id is measured with rows read
+    as local ``y`` and as ``height - 1 - y``. One reading must give >= 0.9 and the other <= 0.3, else this raises.
+    """
+    shares: dict[bool, list[float]] = {False: [], True: []}
+    for fov in sorted(set(label_tifs) & set(centres["fov"].astype(int)))[:n_fovs]:
+        lab = tifffile.imread(label_tifs[fov])
+        h, w = lab.shape
+        c = centres[centres["fov"].astype(int) == fov]
+        x = np.clip(np.round(c["x"].to_numpy(float)).astype(int), 0, w - 1)
+        ids = c["cell_ID"].to_numpy(int)
+        for flipped in (False, True):
+            y = c["y"].to_numpy(float)
+            y = np.clip(np.round(h - 1 - y if flipped else y).astype(int), 0, h - 1)
+            shares[flipped].append(float(np.mean(lab[y, x] == ids)))
+    if not shares[False]:
+        raise ValueError("no FOV has both a CellLabels tile and cell centroids to tell the raster orientation")
+    as_is, flipped = float(np.mean(shares[False])), float(np.mean(shares[True]))
+    if flipped >= 0.9 and as_is <= 0.3:
+        return True
+    if as_is >= 0.9 and flipped <= 0.3:
+        return False
+    raise ValueError(
+        f"CellLabels match the cell centroids in {as_is:.2f} of cells as stored and {flipped:.2f} y-flipped; "
+        "the raster orientation is not clear, so the rasters are not placed."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -190,7 +221,7 @@ def _read_stitched_image(
     fov_locs: pd.DataFrame,
     protein_dir_dict: dict[int, Path],
     morphology_coords: list[str],
-    flip_image: bool,
+    native_flipped: bool,
     *,
     fovs_filter: set[int] | None = None,
     selected_channels: list[str] | None = None,
@@ -216,8 +247,8 @@ def _read_stitched_image(
         that FOV (may be empty).
     morphology_coords
         Channel names parsed from the TIFF metadata.
-    flip_image
-        Whether to flip each tile vertically before stitching.
+    native_flipped
+        How the export stores its rasters, see :func:`_tile_flip`.
     fovs_filter
         If given, only these FOV ids are stitched.
     selected_channels
@@ -235,8 +266,7 @@ def _read_stitched_image(
     Returns
     -------
     tuple[da.Array, list[str], float, float]
-        ``(stitched_image, channel_names, origin_x, origin_y)``; origin is the
-        canvas min over image-bearing FOVs.
+        ``(stitched_image, channel_names, origin_x, origin_y)``; origin is where canvas pixel ``(0, 0)`` sits.
     """
     tif_re = MORPH_FOV_RE
     all_tifs = sorted(images_dir.glob("*.TIF"))
@@ -263,7 +293,7 @@ def _read_stitched_image(
             selected_channels=selected_channels,
             **imread_kwargs,
         )
-        if flip_image:
+        if _tile_flip(fov_locs, fov, native_flipped):
             img = img[:, ::-1, :]
 
         fov_images[fov] = img
@@ -280,10 +310,9 @@ def _read_stitched_image(
 
     # Snap only image-bearing FOVs when tightening (issue #37).
     snap_locs = fov_locs.loc[sorted(seen_fovs)].copy() if tighten_to_seen else fov_locs
+    # canvas pixel (0, 0) is the snapped grid's minimum, whichever FOVs the snap spans (io audit item 1)
+    used_ox, used_oy = float(snap_locs["xmin"].min()), float(snap_locs["ymin"].min())
     fov_locs = _snap_fov_grid(snap_locs, fov_images, fov_size=fov_size)
-
-    used_ox = float(fov_locs.loc[seen_fovs, "xmin"].min())
-    used_oy = float(fov_locs.loc[seen_fovs, "ymin"].min())
 
     H = int(fov_locs.loc[seen_fovs, "y1"].max())
     W = int(fov_locs.loc[seen_fovs, "x1"].max())
@@ -347,7 +376,7 @@ def _read_stitched_cell_labels_from_dir(
     fov_locs: pd.DataFrame,
     *,
     fovs: set[int] | None = None,
-    flip_image: bool = False,
+    native_flipped: bool = False,
     n_workers: int | None = None,
     fov_local_to_global: dict[int, np.ndarray] | None = None,
     fov_size: tuple[float, float] | None = None,
@@ -366,8 +395,8 @@ def _read_stitched_cell_labels_from_dir(
         FOV positions table (indexed by FOV id).
     fovs
         Optional subset of FOV ids to include.
-    flip_image
-        Fallback tile flip, used only when ``flip_y`` is unavailable for the FOV.
+    native_flipped
+        How the export stores its rasters, see :func:`_tile_flip`.
     n_workers
         Parallelism cap for :func:`compute_with_limit`.
     fov_local_to_global
@@ -398,7 +427,7 @@ def _read_stitched_cell_labels_from_dir(
         if arr.ndim != 2:
             raise ValueError(f"Expected 2D label image for {img_path}, got shape {arr.shape}")
 
-        if _label_tile_flip(fov_locs, fov, flip_image):  # see :func:`_label_tile_flip`
+        if _tile_flip(fov_locs, fov, native_flipped):
             arr = arr[::-1, :]
 
         if fov_local_to_global is not None and fov in fov_local_to_global:
@@ -700,7 +729,7 @@ def stitch_segmentation_label_image(
     dataset_id: str | None = None,
     seg_dir_name: str = "CellStatsDir",
     label_prefix: str = "CellLabels",
-    flip_image: bool = False,
+    native_flipped: bool = False,
     n_workers: int | None = None,
     fovs: set[int] | None = None,
     fov_size: tuple[float, float] | None = None,
@@ -726,8 +755,8 @@ def stitch_segmentation_label_image(
         Name of the segmentation directory to search for.
     label_prefix
         Filename prefix for the label TIFFs.
-    flip_image
-        Fallback tile flip, used only when ``flip_y`` is unavailable for the FOV.
+    native_flipped
+        How the export stores its rasters, see :func:`_tile_flip`.
     n_workers
         Parallelism cap for :func:`compute_with_limit`.
     fovs
@@ -797,7 +826,7 @@ def stitch_segmentation_label_image(
         if int(arr.max()) >= len(lut):
             raise ValueError(f"FOV {fov}: label image contains id {int(arr.max())} but mapping has length {len(lut)}.")
         arr = lut[arr]
-        if _label_tile_flip(fov_locs, fov, flip_image):  # see :func:`_label_tile_flip`
+        if _tile_flip(fov_locs, fov, native_flipped):
             arr = arr[::-1, :]
 
         tile = da.from_array(arr, chunks=arr.shape)
