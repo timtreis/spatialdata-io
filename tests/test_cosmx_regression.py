@@ -3196,3 +3196,31 @@ def test_tile_flip_combines_orientation_and_flip_y():
     # bottom-up rows (Run5469_S2) are reversed for y = y0 + y_local, kept for y = y0 + height - y_local
     assert (_tile_flip(locs, 1, True), _tile_flip(locs, 2, True)) == (True, False)
     assert (_tile_flip(locs, 1, False), _tile_flip(locs, 2, False)) == (False, True)
+
+
+def test_label_stitch_scratch_is_removed_and_ids_are_unsigned(tmp_path, monkeypatch):
+    """Audit item 14: CellLabels are streamed tile by tile into an unsigned canvas whose scratch folder goes with it."""
+    import gc
+    import tempfile
+
+    from spatialdata_io.readers.cosmx._stitching import _read_stitched_cell_labels_from_dir
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+
+    labels_dir = tmp_path / "CellLabels"
+    for fov in (1, 2):
+        _write_cell_label_tiff(labels_dir / f"CellLabels_F{fov:03d}.tif", n_cells=3, fov_size=FOV_SIZE)
+    locs = pd.DataFrame(
+        {"xmin": [0.0, float(FOV_SIZE)], "ymin": [0.0, 0.0], "flip_y": [True, True]}, index=pd.Index([1, 2], name="fov")
+    )
+    luts = {f: np.arange(4) + (f * 10) * (np.arange(4) > 0) for f in (1, 2)}
+    stitched, ids, _ = _read_stitched_cell_labels_from_dir(
+        labels_dir, locs, native_flipped=False, fov_local_to_global=luts, fov_size=(FOV_SIZE, FOV_SIZE)
+    )
+    assert stitched.dtype == np.uint32 and ids == {11, 12, 13, 21, 22, 23}
+    assert len(list(scratch.iterdir())) == 1
+    del stitched
+    gc.collect()
+    assert not list(scratch.iterdir())

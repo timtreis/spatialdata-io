@@ -9,7 +9,9 @@ data in memory.
 from __future__ import annotations
 
 import math
+import shutil
 import tempfile
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -60,9 +62,15 @@ def _clip_tile_to_canvas(
 
 
 def _open_temp_zarr(prefix: str, shape: tuple[int, ...], chunks: tuple[int, ...], dtype: Any) -> zarr.Array:
-    """Allocate a fresh temp-backed zarr array for scratch stitching output."""
-    store = zarr.storage.LocalStore(tempfile.mkdtemp(prefix=prefix))
-    return zarr.create_array(store=store, shape=shape, chunks=chunks, dtype=dtype)
+    """Allocate a fresh temp-backed zarr array for scratch stitching output.
+
+    The folder is removed when the array is garbage-collected (after the dask graph reading it is gone), so reads
+    no longer leave one scratch store per raster behind (io audit item 14: 705 found in one temp folder).
+    """
+    path = tempfile.mkdtemp(prefix=prefix)
+    arr = zarr.create_array(store=zarr.storage.LocalStore(path), shape=shape, chunks=chunks, dtype=dtype)
+    weakref.finalize(arr, shutil.rmtree, path, ignore_errors=True)
+    return arr
 
 
 # ---------------------------------------------------------------------------
@@ -413,83 +421,66 @@ def _read_stitched_cell_labels_from_dir(
 
     fov_tif_map = find_cell_label_tifs(cell_labels_dir)
 
-    fov_tiles: dict[int, da.Array] = {}
-    seen_fovs: list[int] = []
-
+    # Pass 1, headers only: which tiles, their shapes (no pixel data is held; io audit item 14).
+    shapes: dict[int, tuple[int, int]] = {}
     for fov, img_path in fov_tif_map.items():
         if fovs is not None and fov not in fovs:
             continue
         if fov not in fov_locs.index:
             logger.warning("Cell labels for FOV %d ignored (no entry in positions table).", fov)
             continue
+        with tifffile.TiffFile(img_path) as tif:
+            shape = tif.series[0].shape
+        if len(shape) != 2:
+            raise ValueError(f"Expected 2D label image for {img_path}, got shape {shape}")
+        shapes[fov] = (int(shape[0]), int(shape[1]))
+        fov_locs.loc[fov, "xmax"] = float(fov_locs["xmin"].loc[fov]) + shape[1]
+        fov_locs.loc[fov, "ymax"] = float(fov_locs["ymin"].loc[fov]) + shape[0]
 
-        arr = tifffile.imread(img_path)
-        if arr.ndim != 2:
-            raise ValueError(f"Expected 2D label image for {img_path}, got shape {arr.shape}")
+    if not shapes:
+        logger.warning("No matching CellLabels TIFs found in %s — skipping labels.", cell_labels_dir)
+        return None, set(), fov_locs
 
+    stitched_fov_locs = fov_locs.loc[sorted(shapes)].copy()
+    stand_ins = {f: np.broadcast_to(np.zeros((), np.uint8), hw) for f, hw in shapes.items()}  # shapes, no memory
+    stitched_fov_locs = _snap_fov_grid(stitched_fov_locs, stand_ins, fov_size=fov_size)
+
+    total_y = int(stitched_fov_locs["y1"].max())
+    total_x = int(stitched_fov_locs["x1"].max())
+    luts = fov_local_to_global or {}
+    top = max((int(lut.max()) for f, lut in luts.items() if f in shapes and len(lut)), default=0)
+    if luts:
+        dtype = np.uint32 if top < 2**32 else np.uint64
+    else:
+        with tifffile.TiffFile(fov_tif_map[min(shapes)]) as tif:
+            dtype = tif.series[0].dtype
+    cy, cx = min(1024, total_y), min(1024, total_x)
+    z_arr = _open_temp_zarr("cosmx_cell_labels_", (total_y, total_x), (cy, cx), dtype)
+
+    # Pass 2: one tile in memory at a time, written straight into the canvas.
+    present_ids: set[int] = set()
+    for fov in tqdm(sorted(shapes), desc="Stitching CellLabels", unit="fov"):
+        arr = tifffile.imread(fov_tif_map[fov])
         if _tile_flip(fov_locs, fov, native_flipped):
             arr = arr[::-1, :]
-
-        if fov_local_to_global is not None and fov in fov_local_to_global:
-            lut = fov_local_to_global[fov]
+        if fov in luts:
+            lut = luts[fov]
             if arr.max() >= len(lut):
                 raise ValueError(
                     f"FOV {fov}: label image contains id {int(arr.max())} but mapping has length {len(lut)}."
                 )
             arr = lut[arr]
-
-        tile = da.from_array(arr, chunks=arr.shape)
-
-        h, w = arr.shape
-        fov_locs.loc[fov, "xmax"] = float(fov_locs["xmin"].loc[fov]) + w
-        fov_locs.loc[fov, "ymax"] = float(fov_locs["ymin"].loc[fov]) + h
-
-        fov_tiles[fov] = tile
-        seen_fovs.append(fov)
-
-    if not seen_fovs:
-        logger.warning("No matching CellLabels TIFs found in %s — skipping labels.", cell_labels_dir)
-        return None, set(), fov_locs
-
-    stitched_fov_locs = fov_locs.loc[sorted(seen_fovs)].copy()
-    stitched_fov_locs = _snap_fov_grid(stitched_fov_locs, fov_tiles, fov_size=fov_size)
-
-    total_y = int(stitched_fov_locs["y1"].max())
-    total_x = int(stitched_fov_locs["x1"].max())
-
-    cy = min(1024, total_y)
-    cx = min(1024, total_x)
-
-    z_arr = _open_temp_zarr("cosmx_cell_labels_", (total_y, total_x), (cy, cx), next(iter(fov_tiles.values())).dtype)
-
-    store_ops: list[Delayed] = []
-    lock = SerializableLock()  # shared across tiles: serialises writes to shared zarr chunks
-
-    for fov, tile in fov_tiles.items():
-        tile = tile.rechunk((cy, cx))
-
-        y0 = int(stitched_fov_locs["y0"].loc[fov])
-        y1 = int(stitched_fov_locs["y1"].loc[fov])
-        x0 = int(stitched_fov_locs["x0"].loc[fov])
-        x1 = int(stitched_fov_locs["x1"].loc[fov])
-
+        y0, y1 = int(stitched_fov_locs["y0"].loc[fov]), int(stitched_fov_locs["y1"].loc[fov])
+        x0, x1 = int(stitched_fov_locs["x0"].loc[fov]), int(stitched_fov_locs["x1"].loc[fov])
         slices = _clip_tile_to_canvas(y0, y1, x0, x1, total_y, total_x)
         if slices is None:
             continue
         gl_y, gl_x, src_y, src_x = slices
-
-        op = da.store(tile[src_y, src_x], z_arr, regions=(gl_y, gl_x), lock=lock, compute=False)  # type: ignore[arg-type]  # dask types reject zarr targets and SerializableLock, both supported
-        store_ops.append(op)
-
-    with ProgressBar():
-        compute_with_limit(*store_ops, n_workers=n_workers)
+        tile = np.asarray(arr[src_y, src_x], dtype=dtype)
+        z_arr[gl_y, gl_x] = tile
+        present_ids.update(int(v) for v in np.unique(tile) if v != 0)
 
     stitched = da.from_zarr(z_arr)
-
-    uniq_da = da.unique(stitched)
-    uniq_np = np.asarray(uniq_da.compute(), dtype=int)
-    present_ids = {int(x) for x in uniq_np if x != 0}
-
     return stitched, present_ids, stitched_fov_locs
 
 
